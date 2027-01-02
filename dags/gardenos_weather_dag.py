@@ -70,7 +70,10 @@ def fetch_and_load_open_meteo():
                 "weather_code",
             ]
         ),
-        "hourly": "soil_temperature_6cm,soil_moisture_3_to_9cm,relative_humidity_2m",
+        "hourly": (
+            "soil_temperature_6cm,soil_moisture_3_to_9cm,"
+            "relative_humidity_2m,wind_speed_10m"
+        ),
     }
 
     resp = requests.get(OPEN_METEO_URL, params=params, timeout=30)
@@ -82,19 +85,24 @@ def fetch_and_load_open_meteo():
     soil_temps = hourly.get("soil_temperature_6cm", [])
     soil_moists = hourly.get("soil_moisture_3_to_9cm", [])
     humidities = hourly.get("relative_humidity_2m", [])
+    wind_speeds = hourly.get("wind_speed_10m", [])
 
     soil_temp_by_day = defaultdict(list)
     soil_moist_by_day = defaultdict(list)
     humidity_by_day = defaultdict(list)
+    wind_speed_by_day = defaultdict(list)
 
     for idx, ts in enumerate(times):
         day_str = ts[:10]
+        hour = int(ts[11:13])
         if idx < len(soil_temps) and soil_temps[idx] is not None:
             soil_temp_by_day[day_str].append(float(soil_temps[idx]))
         if idx < len(soil_moists) and soil_moists[idx] is not None:
             soil_moist_by_day[day_str].append(float(soil_moists[idx]))
         if idx < len(humidities) and humidities[idx] is not None:
             humidity_by_day[day_str].append(float(humidities[idx]))
+        if 6 <= hour <= 20 and idx < len(wind_speeds) and wind_speeds[idx] is not None:
+            wind_speed_by_day[day_str].append(float(wind_speeds[idx]))
 
     daily = payload["daily"]
     today_warsaw = datetime.now(WARSAW_TZ).date()
@@ -105,10 +113,12 @@ def fetch_and_load_open_meteo():
         st_vals = soil_temp_by_day.get(day_str, [])
         sm_vals = soil_moist_by_day.get(day_str, [])
         hum_vals = humidity_by_day.get(day_str, [])
+        ws_vals = wind_speed_by_day.get(day_str, [])
 
         soil_temp_mean = round(sum(st_vals) / len(st_vals), 2) if st_vals else None
         soil_moist_mean = round(sum(sm_vals) / len(sm_vals), 4) if sm_vals else None
         humidity_mean = round(sum(hum_vals) / len(hum_vals), 2) if hum_vals else None
+        wind_speed_mean = round(sum(ws_vals) / len(ws_vals), 2) if ws_vals else None
 
         rows.append(
             (
@@ -118,6 +128,7 @@ def fetch_and_load_open_meteo():
                 daily["precipitation_sum"][i],
                 daily["et0_fao_evapotranspiration"][i],
                 daily["wind_gusts_10m_max"][i],
+                wind_speed_mean,
                 soil_temp_mean,
                 soil_moist_mean,
                 humidity_mean,
@@ -129,16 +140,18 @@ def fetch_and_load_open_meteo():
     upsert_sql = """
         INSERT INTO weather_daily (
             weather_date, temp_min, temp_max, precipitation_mm, et0_mm,
-            wind_gusts_max_kmh, soil_temp_6cm_mean, soil_moisture_3_9cm_mean,
-            humidity_mean, weather_code, is_forecast, fetched_at
+            wind_gusts_max_kmh, wind_speed_mean_kmh, soil_temp_6cm_mean,
+            soil_moisture_3_9cm_mean, humidity_mean, weather_code,
+            is_forecast, fetched_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
         ON CONFLICT (weather_date) DO UPDATE SET
             temp_min = EXCLUDED.temp_min,
             temp_max = EXCLUDED.temp_max,
             precipitation_mm = EXCLUDED.precipitation_mm,
             et0_mm = EXCLUDED.et0_mm,
             wind_gusts_max_kmh = EXCLUDED.wind_gusts_max_kmh,
+            wind_speed_mean_kmh = EXCLUDED.wind_speed_mean_kmh,
             soil_temp_6cm_mean = EXCLUDED.soil_temp_6cm_mean,
             soil_moisture_3_9cm_mean = EXCLUDED.soil_moisture_3_9cm_mean,
             humidity_mean = EXCLUDED.humidity_mean,
@@ -221,6 +234,10 @@ def fetch_and_load_imgw_alerts():
 
 def send_discord_notifications(**context):
     webhook_url = Variable.get("gardenos_discord_webhook_secret").strip()
+    delicate_plants_enabled = Variable.get(
+        "gardenos_wind_delicate_alert", default_var="false"
+    ).strip().lower() in ("true", "1", "yes", "tak")
+
     dag_run = context.get("dag_run")
     force_summary = bool(dag_run and dag_run.conf and dag_run.conf.get("force_summary"))
 
@@ -261,7 +278,8 @@ def send_discord_notifications(**context):
             cur.execute(
                 """
                 SELECT weather_date, temp_min, temp_max, precipitation_mm,
-                       wind_gusts_max_kmh, soil_temp_6cm_mean, humidity_mean
+                       wind_gusts_max_kmh, wind_speed_mean_kmh,
+                       soil_temp_6cm_mean, humidity_mean
                 FROM weather_daily
                 WHERE weather_date IN (%s, %s)
                 ORDER BY weather_date;
@@ -279,7 +297,7 @@ def send_discord_notifications(**context):
             frost_title = "Alert silnego mrozu" if is_winter else "Alert przymrozkowy"
             frost_tip = " — sprawdź okrycia wrażliwych roślin." if is_winter else ""
 
-            for w_date, t_min, t_max, precip, wind_g, soil_t, hum in forecast_rows:
+            for w_date, t_min, t_max, precip, wind_g, wind_avg, soil_t, hum in forecast_rows:
                 if t_min is not None and float(t_min) <= frost_threshold:
                     day_lbl = "Dzisiaj" if w_date == today else "Jutro"
                     messages.append(
@@ -287,13 +305,40 @@ def send_discord_notifications(**context):
                         f"min. **{float(t_min):.1f}°C** (max {float(t_max):.1f}°C){frost_tip}"
                     )
 
-            # 3. Alert wiatrowy (porywy >= 55 km/h dzisiaj lub jutro)
-            for w_date, t_min, t_max, precip, wind_g, soil_t, hum in forecast_rows:
-                if wind_g is not None and float(wind_g) >= 55.0:
-                    day_lbl = "Dzisiaj" if w_date == today else "Jutro"
+            # 3. Trzystopniowy alert wiatrowy (50 / 70 / 90+ km/h) + opcjonalny 35 km/h
+            for w_date, t_min, t_max, precip, wind_g, wind_avg, soil_t, hum in forecast_rows:
+                if wind_g is None and wind_avg is None:
+                    continue
+                day_lbl = "Dzisiaj" if w_date == today else "Jutro"
+                date_txt = w_date.strftime("%d.%m")
+                gust_val = float(wind_g) if wind_g is not None else 0.0
+                avg_val = float(wind_avg) if wind_avg is not None else 0.0
+                gust_txt = f"{gust_val:.0f} km/h" if wind_g is not None else "brak"
+                avg_txt = f"{avg_val:.1f} km/h" if wind_avg is not None else "brak"
+
+                if gust_val >= 90.0:
                     messages.append(
-                        f"💨 **Dzieńdobry.** **Alert wiatrowy ({day_lbl}, {w_date.strftime('%d.%m')}):** "
-                        f"porywy do **{float(wind_g):.0f} km/h** — dociśnij agrowłókninę, sprawdź tyczki i zamknij tunel."
+                        f"🌪️ **Dzie-nie-nie-UWAGA!!!** **Alarm krytyczny: Wichura ({day_lbl}, {date_txt}):** "
+                        f"porywy do **{gust_txt}** (śr. {avg_txt}) — ryzyko poważnych uszkodzeń drzew i słabiej "
+                        f"zakotwiczonych obiektów. Przenieś wszystko, co może odlecieć, i unikaj prac pod drzewami."
+                    )
+                elif gust_val >= 70.0 or avg_val >= 55.0:
+                    messages.append(
+                        f"🚨 **Dzie-nie-nie-UWAGA!!!** **Alert pilny: Silny wiatr ({day_lbl}, {date_txt}):** "
+                        f"porywy do **{gust_txt}** (śr. {avg_txt}) — ryzyko łamania gałęzi, uszkodzeń folii "
+                        f"i przesunięcia konstrukcji. Przełóż prace pod drzewami."
+                    )
+                elif gust_val >= 50.0:
+                    messages.append(
+                        f"💨 **Dzieńdobry.** **Zabezpiecz ogród ({day_lbl}, {date_txt}):** "
+                        f"porywy do **{gust_txt}** (śr. {avg_txt}) — zamknij drzwi i okna w szklarni/tunelu, "
+                        f"zwiń parasol, podeprzyj wysokie byliny i przenieś lekkie donice."
+                    )
+                elif delicate_plants_enabled and gust_val >= 35.0:
+                    messages.append(
+                        f"🍃 **Dzieńdobry.** **Delikatne rośliny / taras ({day_lbl}, {date_txt}):** "
+                        f"porywy do **{gust_txt}** — sprawdź wysokie pomidory, młode sadzonki, lekką rozsadę "
+                        f"i donice na nieosłoniętym balkonie."
                     )
 
             # 4. Deficyt wody z ostatnich 3 dni (sezon: marzec–październik)
@@ -342,7 +387,7 @@ def send_discord_notifications(**context):
                         if avg_soil_f >= thresh and can_send_alert(cur, key):
                             sent_alert_keys.append(key)
                             messages.append(
-                                f"🌱 **Dzieńdobry.** Dobre wieździ. **Gleba przekroczyła {tag}°C!** "
+                                f"🌱 **Dzieńdobry.** **Gleba przekroczyła {tag}°C!** "
                                 f"Średnia z 3 dni (6 cm) to **{avg_soil_f:.1f}°C** — można już siać/sadzić: {plants}."
                             )
 
@@ -369,28 +414,53 @@ def send_discord_notifications(**context):
                         f"przejrzyj dolne liście pomidorów i ogórków."
                     )
 
-            # 7. Okno na opryski i nawożenie dolistne (marzec–październik, maks. raz na 5 dni)
-            if 3 <= today.month <= 10 and today_row:
+            # 7. Opryski i nawożenie dolistne na bazie średniego wiatru (marzec–październik)
+            if 5 <= today.month <= 9 and today_row:
                 t_max_today = float(today_row[2]) if today_row[2] is not None else None
                 precip_today = float(today_row[3]) if today_row[3] is not None else 99.0
-                wind_today = float(today_row[4]) if today_row[4] is not None else 99.0
+                wind_avg_today = float(today_row[5]) if today_row[5] is not None else None
                 precip_tomorrow = (
                     float(tomorrow_row[3])
                     if tomorrow_row and tomorrow_row[3] is not None
                     else 0.0
                 )
                 if (
-                    t_max_today is not None
+                    wind_avg_today is not None
+                    and wind_avg_today < 14.4
+                    and t_max_today is not None
                     and 10.0 <= t_max_today <= 25.0
                     and precip_today < 0.5
                     and precip_tomorrow < 2.0
-                    and wind_today <= 20.0
                     and can_send_alert(cur, "spray_window", cooldown_days=5)
                 ):
                     sent_alert_keys.append("spray_window")
+                    if wind_avg_today <= 5.4:
+                        wind_note = f"optymalne warunki (śr. {wind_avg_today:.1f} km/h)"
+                    else:
+                        wind_note = f"akceptowalne warunki (śr. {wind_avg_today:.1f} km/h, poniżej limitu 14,4 km/h)"
                     messages.append(
                         f"🧴 **Dzieńdobry.** **Dobre okno na opryski / nawożenie dolistne:** "
-                        f"dziś bez deszczu, wiatr słaby (porywy {wind_today:.0f} km/h) i bez upału (max {t_max_today:.1f}°C)."
+                        f"{wind_note}, bez deszczu i bez upału (max {t_max_today:.1f}°C)."
+                    )
+                elif (
+                    wind_avg_today is not None
+                    and wind_avg_today >= 14.4
+                    and can_send_alert(cur, "spray_unfavorable", cooldown_days=3)
+                ):
+                    sent_alert_keys.append("spray_unfavorable")
+                    if wind_avg_today <= 18.0:
+                        detail = (
+                            "powyżej 14,4 km/h — bez technik ograniczających znoszenie "
+                            "lepiej odłożyć oprysk (z redukcją znoszenia >=75% limit to 18 km/h)."
+                        )
+                    else:
+                        detail = (
+                            "powyżej limitu 18 km/h — odłóż opryski, nawet przy użyciu "
+                            "dyszy ograniczających znoszenie."
+                        )
+                    messages.append(
+                        f"🚫 **Dzieńdobry.** **Niekorzystne warunki do oprysku:** "
+                        f"średni wiatr to **{wind_avg_today:.1f} km/h** — {detail}"
                     )
 
             # 8a. Niedzielne podsumowanie zadań z Planera na nadchodzący tydzień
@@ -440,14 +510,16 @@ def send_discord_notifications(**context):
 
             # Raport testowy przy ręcznym uruchomieniu z {"force_summary": true}
             if force_summary and today_row:
-                w_date, t_min, t_max, precip, wind_g, soil_t, hum = today_row
+                w_date, t_min, t_max, precip, wind_g, wind_avg, soil_t, hum = today_row
                 soil_txt = f"{float(soil_t):.1f}°C" if soil_t is not None else "brak"
                 hum_txt = f"{float(hum):.0f}%" if hum is not None else "brak"
-                wind_txt = f"{float(wind_g):.0f} km/h" if wind_g is not None else "brak"
+                gust_txt = f"{float(wind_g):.0f} km/h" if wind_g is not None else "brak"
+                avg_txt = f"{float(wind_avg):.1f} km/h" if wind_avg is not None else "brak"
                 messages.append(
-                    f"🌤️ **DŻEŹDŹ** **Raport testowy ({w_date.strftime('%d.%m.%Y')}):**\n"
+                    f"🌤️ **Raport testowy GardenOS ({w_date.strftime('%d.%m.%Y')}):**\n"
                     f"Temp: {float(t_min):.1f}°C .. {float(t_max):.1f}°C | "
-                    f"Opady: {float(precip):.1f} mm | Wiatr: {wind_txt}\n"
+                    f"Opady: {float(precip):.1f} mm\n"
+                    f"Wiatr śr.: {avg_txt} | Porywy: {gust_txt}\n"
                     f"Wilgotność: {hum_txt} | Gleba (6 cm): {soil_txt}"
                 )
 
