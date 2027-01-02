@@ -700,7 +700,9 @@ with tab_pogoda:
             w_df[col] = pd.to_numeric(w_df[col], errors="coerce")
 
         w_df["date_dt"] = pd.to_datetime(w_df["weather_date"])
-        w_df["cum_balance_mm"] = w_df["water_balance_mm"].fillna(0.0).cumsum()
+        w_df["bal_3d_mm"] = (
+            w_df["water_balance_mm"].rolling(window=3, min_periods=1).sum()
+        )
 
         # --- Wykres 1: Temperatura powietrza i gleby ---
         st.subheader("🌡️ Temperatura powietrza i gleby (6 cm)")
@@ -774,8 +776,8 @@ with tab_pogoda:
         )
         st.plotly_chart(fig_temp, use_container_width=True)
 
-        # --- Wykres 2: Opady, parowanie ET0 i bilans wodny ---
-        st.subheader("💧 Opady, parowanie (ET0) i skumulowany bilans")
+        # --- Wykres 2: Opady, parowanie ET0 i bilans 3-dniowy ---
+        st.subheader("💧 Opady, parowanie (ET0) i bilans 3-dniowy")
         fig_water = make_subplots(specs=[[{"secondary_y": True}]])
         fig_water.add_trace(
             go.Bar(
@@ -801,15 +803,34 @@ with tab_pogoda:
         fig_water.add_trace(
             go.Scatter(
                 x=w_df["date_dt"],
-                y=w_df["cum_balance_mm"],
+                y=w_df["bal_3d_mm"],
                 mode="lines+markers",
-                name="Bilans skumul. (mm)",
+                name="Bilans 3 dni (mm)",
                 line=dict(color="#1ABC9C", width=2.5),
                 marker=dict(size=5),
-                hovertemplate="%{y:.1f} mm<extra>Bilans skumul.</extra>",
+                hovertemplate="%{y:.1f} mm<extra>Bilans 3 dni</extra>",
             ),
             secondary_y=True,
         )
+        fig_water.add_hline(
+            y=0,
+            line_dash="dot",
+            line_color="rgba(150, 150, 150, 0.5)",
+            secondary_y=True,
+        )
+        min_bal = w_df["bal_3d_mm"].min(skipna=True)
+        if 3 <= today.month <= 10 or (pd.notna(min_bal) and min_bal < 0):
+            thresh = -6.0 if today.month in (3, 10) else -10.0
+            fig_water.add_hline(
+                y=thresh,
+                line_dash="dash",
+                line_color="#E74C3C",
+                line_width=1.2,
+                annotation_text=f"Próg podlewania ({thresh:.0f} mm)",
+                annotation_position="bottom left",
+                annotation_font_size=10,
+                secondary_y=True,
+            )
         add_today_line(fig_water, today, w_df["date_dt"])
         fig_water.update_layout(
             barmode="group",
@@ -819,9 +840,9 @@ with tab_pogoda:
             legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0),
         )
         fig_water.update_yaxes(title_text="mm / dzień", secondary_y=False)
-        fig_water.update_yaxes(title_text="Bilans skumul. (mm)", secondary_y=True)
+        fig_water.update_yaxes(title_text="Bilans 3 dni (mm)", secondary_y=True)
         st.plotly_chart(fig_water, use_container_width=True)
-
+        
         # --- Wykres 3: Wiatr dzienny i porywy ---
         st.subheader("💨 Wiatr dzienny (6:00–20:00) i porywy")
         show_storm_lines = st.checkbox(
