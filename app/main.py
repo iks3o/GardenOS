@@ -4,13 +4,21 @@ import os
 
 import altair as alt
 import pandas as pd
+import plotly.graph_objects as go
 import psycopg2
 import streamlit as st
+from dateutil.tz import gettz
+from plotly.subplots import make_subplots
+
+WARSAW_TZ = gettz("Europe/Warsaw")
 
 MONTH_NAMES = {
     1: "Styczeń", 2: "Luty", 3: "Marzec", 4: "Kwiecień",
     5: "Maj", 6: "Czerwiec", 7: "Lipiec", 8: "Sierpień",
     9: "Wrzesień", 10: "Październik", 11: "Listopad", 12: "Grudzień",
+}
+WEEKDAY_SHORT = {
+    0: "Pon", 1: "Wt", 2: "Śr", 3: "Czw", 4: "Pt", 5: "Sob", 6: "Ndz",
 }
 UNITS = ["kg", "g", "szt", "pęczek"]
 MOON_NAMES = [
@@ -18,6 +26,37 @@ MOON_NAMES = [
     "Pełnia", "Znikający garb", "Ostatnia kwadra", "Znikający sierp",
 ]
 MOON_EMOJIS = ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"]
+
+WMO_CODES = {
+    0: "☀️ Bezchmurnie",
+    1: "🌤️ Przeważnie pogodnie",
+    2: "⛅ Częściowe zachmurzenie",
+    3: "☁️ Pochmurno",
+    45: "🌫️ Mgła",
+    48: "🌫️ Mgła osadzająca szadź",
+    51: "🌦️ Słaba mżawka",
+    53: "🌦️ Mżawka",
+    55: "🌧️ Gęsta mżawka",
+    56: "🌧️ Słaba marznąca mżawka",
+    57: "🌧️ Marznąca mżawka",
+    61: "🌦️ Słaby deszcz",
+    63: "🌧️ Deszcz",
+    65: "🌧️ Ulewny deszcz",
+    66: "🌨️ Słaby marznący deszcz",
+    67: "🌨️ Marznący deszcz",
+    71: "🌨️ Słaby śnieg",
+    73: "❄️ Śnieg",
+    75: "❄️ Intensywny śnieg",
+    77: "❄️ Ziarna śnieżne",
+    80: "🌦️ Słabe przelotne opady",
+    81: "🌧️ Przelotny deszcz",
+    82: "⛈️ Silne przelotne opady",
+    85: "🌨️ Przelotny śnieg",
+    86: "❄️ Silne opady śniegu",
+    95: "⛈️ Burza",
+    96: "⛈️ Burza z drobnym gradem",
+    99: "⛈️ Burza z gradem",
+}
 
 
 def get_conn():
@@ -120,8 +159,194 @@ def fmt_roi_delta(val) -> tuple[str, str]:
     return f"{float(val):+.1f}% ROI".replace(".", ","), "normal"
 
 
+def fmt_num(val, suffix: str = "", digits: int = 1) -> str:
+    if val is None or pd.isna(val):
+        return "brak"
+    return f"{float(val):.{digits}f}{suffix}".replace(".", ",")
+
+
+def format_dt_warsaw(val) -> str:
+    if val is None or pd.isna(val):
+        return "brak danych"
+    if isinstance(val, pd.Timestamp):
+        val = val.to_pydatetime()
+    if val.tzinfo is not None:
+        val = val.astimezone(WARSAW_TZ)
+    return val.strftime("%d.%m.%Y %H:%M")
+
+
+def wmo_label(code) -> str:
+    if code is None or pd.isna(code):
+        return "—"
+    c = int(code)
+    return WMO_CODES.get(c, f"Kod {c}")
+
+
+def evaluate_spray_window(
+    today_row, tomorrow_row, today_date: datetime.date
+) -> tuple[str, str]:
+    """Zwraca (poziom_st, opis) zgodny z progami w DAG-u Airflowa."""
+    if today_row is None:
+        return "info", "🧴 Oprysk dziś: brak danych pogodowych na dzisiaj."
+
+    t_max = float(today_row["temp_max"]) if pd.notna(today_row["temp_max"]) else None
+    precip_today = (
+        float(today_row["precipitation_mm"])
+        if pd.notna(today_row["precipitation_mm"])
+        else None
+    )
+    wind_avg = (
+        float(today_row["wind_speed_mean_kmh"])
+        if pd.notna(today_row["wind_speed_mean_kmh"])
+        else None
+    )
+    precip_tom = (
+        float(tomorrow_row["precipitation_mm"])
+        if tomorrow_row is not None and pd.notna(tomorrow_row["precipitation_mm"])
+        else 0.0
+    )
+
+    if wind_avg is None or t_max is None or precip_today is None:
+        return (
+            "info",
+            "🧴 Oprysk dziś: brak pełnych danych (wiatr dzienny / temp. / opady).",
+        )
+
+    season_note = (
+        " *(poza głównym sezonem)*" if today_date.month in (11, 12, 1, 2, 3) else ""
+    )
+
+    errors = []
+    warnings = []
+
+    if precip_today >= 0.5:
+        errors.append(f"opady dziś ({fmt_num(precip_today, ' mm')})")
+    if precip_tom >= 2.0:
+        errors.append(f"opady jutro ({fmt_num(precip_tom, ' mm')})")
+
+    if wind_avg > 18.0:
+        errors.append(
+            f"wiatr śr. 6–20: {fmt_num(wind_avg, ' km/h')} (powyżej limitu 18 km/h)"
+        )
+    elif wind_avg >= 14.4:
+        warnings.append(
+            f"wiatr śr. 6–20: {fmt_num(wind_avg, ' km/h')} "
+            f"(powyżej 14,4 km/h — tylko technika redukująca znoszenie ≥75%)"
+        )
+
+    if t_max < 10.0:
+        warnings.append(f"za chłodno (max {fmt_num(t_max, '°C')}, zalecane ≥10°C)")
+    elif t_max > 25.0:
+        warnings.append(f"za gorąco (max {fmt_num(t_max, '°C')}, zalecane ≤25°C)")
+
+    if errors:
+        reasons = "; ".join(errors + warnings)
+        return "error", f"🚫 **Oprysk dziś: niekorzystne warunki** — {reasons}.{season_note}"
+
+    if warnings:
+        reasons = "; ".join(warnings)
+        return "warning", f"⚠️ **Oprysk dziś: ostrożnie / wstrzymaj się** — {reasons}.{season_note}"
+
+    if wind_avg <= 5.4:
+        if wind_avg < 1.8:
+            wind_desc = f"bardzo słaby wiatr (śr. 6–20: {fmt_num(wind_avg, ' km/h')})"
+        else:
+            wind_desc = f"optymalny wiatr wg IOR-PIB (śr. 6–20: {fmt_num(wind_avg, ' km/h')})"
+    else:
+        wind_desc = (
+            f"akceptowalny wiatr (śr. 6–20: {fmt_num(wind_avg, ' km/h')}, "
+            f"poniżej 14,4 km/h)"
+        )
+
+    return (
+        "success",
+        f"🧴 **Oprysk dziś: dobre okno** — {wind_desc}, bez deszczu, "
+        f"max {fmt_num(t_max, '°C')}.{season_note}",
+    )
+
+
+def render_spray_banner(level: str, text: str):
+    if level == "success":
+        st.success(text)
+    elif level == "warning":
+        st.warning(text)
+    elif level == "error":
+        st.error(text)
+    else:
+        st.info(text)
+
+
+def render_active_alerts(alerts_df: pd.DataFrame):
+    if alerts_df.empty:
+        return
+    for row in alerts_df.itertuples():
+        sev = int(row.severity) if pd.notna(row.severity) else None
+        sev_txt = f"st. {sev}" if sev is not None else "brak st."
+        valid_to_txt = format_dt_warsaw(row.valid_to)
+        prob_txt = (
+            f" | Prawdop.: {int(row.probability)}%"
+            if pd.notna(row.probability)
+            else ""
+        )
+        desc = (row.description or "").strip()
+        msg = (
+            f"**⚠️ IMGW ({sev_txt}) — {row.event_name}**  \n"
+            f"Ważne do: **{valid_to_txt}**{prob_txt}"
+            + (f"  \n{desc}" if desc else "")
+        )
+        if sev is not None and sev >= 2:
+            st.error(msg)
+        else:
+            st.warning(msg)
+
+
+def add_today_line(fig: go.Figure, today_date: datetime.date, dates_series: pd.Series):
+    if dates_series.empty:
+        return
+    min_d = dates_series.min().date()
+    max_d = dates_series.max().date()
+    if min_d <= today_date <= max_d:
+        iso = today_date.isoformat()
+        fig.add_shape(
+            type="line",
+            x0=iso,
+            x1=iso,
+            y0=0,
+            y1=1,
+            xref="x",
+            yref="paper",
+            line=dict(color="rgba(120, 120, 120, 0.7)", width=1.5, dash="dash"),
+        )
+        fig.add_annotation(
+            x=iso,
+            y=1,
+            xref="x",
+            yref="paper",
+            text="Dziś",
+            showarrow=False,
+            yshift=10,
+            font=dict(size=11, color="rgba(120, 120, 120, 0.95)"),
+        )
+
+
+def next_soil_milestone(avg_soil) -> str:
+    if avg_soil is None or pd.isna(avg_soil):
+        return "brak danych"
+    val = float(avg_soil)
+    if val < 5.0:
+        return "próg 5°C: przedplon"
+    if val < 10.0:
+        return "≥5°C (przedplon OK), kolejny: 10°C"
+    if val < 15.0:
+        return "≥10°C (buraki/fasolka OK), kolejny: 15°C"
+    return "≥15°C (ciepłolubne OK)"
+
+
 st.set_page_config(page_title="GardenOS", page_icon="🌱", layout="centered")
 st.title("🌱 GardenOS")
+
+today = datetime.datetime.now(WARSAW_TZ).date()
+tomorrow = today + datetime.timedelta(days=1)
 
 plants_df = fetch_df(
     "SELECT id, species, variety, default_unit FROM plants ORDER BY species, variety;"
@@ -131,13 +356,73 @@ plant_options = {
     for row in plants_df.itertuples()
 }
 
-tab_dashboard, tab_planer, tab_zbiory, tab_koszty, tab_cennik = st.tabs(
-    ["📊 Dashboard", "✅ Planer", "🧺 Zbiory", "💸 Koszty", "🏷️ Cennik"]
+# Wspólne dane pogodowe (jeden zestaw zapytań dla Dashboardu i zakładki Pogoda)
+active_alerts_df = fetch_df(
+    """
+    SELECT alert_id, event_name, severity, probability, valid_from, valid_to, description
+    FROM weather_alerts
+    WHERE valid_to IS NULL OR valid_to >= NOW()
+    ORDER BY severity DESC NULLS LAST, valid_from;
+    """
+)
+
+today_tomorrow_df = fetch_df(
+    """
+    SELECT weather_date, temp_min, temp_max, precipitation_mm, et0_mm,
+           water_balance_mm, wind_gusts_max_kmh, wind_speed_mean_kmh,
+           soil_temp_6cm_mean, soil_moisture_3_9cm_mean, humidity_mean,
+           weather_code, fetched_at
+    FROM weather_daily
+    WHERE weather_date IN (%s, %s)
+    ORDER BY weather_date;
+    """,
+    (today, tomorrow),
+)
+
+d3 = today - datetime.timedelta(days=3)
+d2 = today - datetime.timedelta(days=2)
+d1 = today - datetime.timedelta(days=1)
+
+stats_3d_row = fetch_df(
+    """
+    SELECT
+        COALESCE(SUM(water_balance_mm) FILTER (WHERE weather_date BETWEEN %s AND %s), 0) AS bal_3d,
+        COUNT(water_balance_mm) FILTER (WHERE weather_date BETWEEN %s AND %s) AS bal_days,
+        AVG(soil_temp_6cm_mean) FILTER (WHERE weather_date BETWEEN %s AND %s) AS avg_soil_3d,
+        COUNT(soil_temp_6cm_mean) FILTER (WHERE weather_date BETWEEN %s AND %s) AS soil_days,
+        COUNT(*) FILTER (
+            WHERE weather_date BETWEEN %s AND %s
+              AND humidity_mean >= 80
+              AND precipitation_mm >= 1.0
+              AND temp_max BETWEEN 15 AND 28
+              AND temp_min >= 10
+        ) AS fungal_days
+    FROM weather_daily
+    WHERE weather_date BETWEEN %s AND %s;
+    """,
+    (d3, d1, d3, d1, d2, today, d2, today, d3, d1, d3, today),
+).iloc[0]
+
+today_row = None
+tomorrow_row = None
+if not today_tomorrow_df.empty:
+    t_match = today_tomorrow_df[today_tomorrow_df["weather_date"] == today]
+    tm_match = today_tomorrow_df[today_tomorrow_df["weather_date"] == tomorrow]
+    if not t_match.empty:
+        today_row = t_match.iloc[0]
+    if not tm_match.empty:
+        tomorrow_row = tm_match.iloc[0]
+
+spray_level, spray_text = evaluate_spray_window(today_row, tomorrow_row, today)
+
+tab_dashboard, tab_pogoda, tab_planer, tab_zbiory, tab_koszty, tab_cennik = st.tabs(
+    ["📊 Dashboard", "🌤️ Pogoda", "✅ Planer", "🧺 Zbiory", "💸 Koszty", "🏷️ Cennik"]
 )
 
 # ---------- TAB 1: DASHBOARD ----------
 with tab_dashboard:
-    today = datetime.date.today()
+    render_active_alerts(active_alerts_df)
+
     iso_week = today.isocalendar()[1]
     m_emoji, m_name = moon_phase(today)
 
@@ -145,6 +430,35 @@ with tab_dashboard:
     h1.metric("Dzisiaj", today.strftime("%d.%m.%Y"))
     h2.metric("Tydzień roku", f"T{iso_week}")
     h3.metric("Księżyc", f"{m_emoji} {m_name}")
+
+    # Pasek pogodowy na Dashboardzie
+    if today_row is not None:
+        temp_txt = (
+            f"{fmt_num(today_row['temp_min'], '°')} / {fmt_num(today_row['temp_max'], '°C')}"
+            if pd.notna(today_row["temp_min"]) and pd.notna(today_row["temp_max"])
+            else "brak"
+        )
+        soil_txt = fmt_num(today_row["soil_temp_6cm_mean"], "°C")
+        bal_3d_txt = (
+            fmt_num(stats_3d_row["bal_3d"], " mm")
+            if int(stats_3d_row["bal_days"]) > 0
+            else "brak"
+        )
+        bal_help = (
+            "Suma bilansu wodnego (opady − ET0) z ostatnich 3 dni. "
+            "Próg podlewania: -6 mm (marzec/październik) i -10 mm (kwiecień–wrzesień)."
+        )
+        w1, w2, w3 = st.columns(3)
+        w1.metric(
+            "Temp. dziś (min / max)",
+            temp_txt,
+            help=f"{wmo_label(today_row['weather_code'])} | Opady: {fmt_num(today_row['precipitation_mm'], ' mm')}",
+        )
+        w2.metric("Gleba (6 cm)", soil_txt)
+        w3.metric("Bilans wody (3 dni)", bal_3d_txt, help=bal_help)
+        render_spray_banner(spray_level, spray_text)
+    else:
+        st.info("Brak danych pogodowych na dzisiaj — sprawdź DAG `gardenos_weather_and_alerts`.")
 
     st.divider()
 
@@ -299,7 +613,385 @@ with tab_dashboard:
     t1.metric("Do zrobienia", int(tasks_stat["todo"]))
     t2.metric("Zrobione", int(tasks_stat["done"]))
 
-# ---------- TAB 2: PLANER ----------
+# ---------- TAB 2: POGODA ----------
+with tab_pogoda:
+    render_active_alerts(active_alerts_df)
+    render_spray_banner(spray_level, spray_text)
+
+    # Podsumowanie 3-dniowych wskaźników ogrodniczych
+    s1, s2, s3 = st.columns(3)
+    soil_3d_val = stats_3d_row["avg_soil_3d"]
+    s1.metric(
+        "Gleba śr. (3 dni, 6 cm)",
+        fmt_num(soil_3d_val, "°C"),
+        help=f"Liczba dni z pomiarem: {int(stats_3d_row['soil_days'])}/3.",
+    )
+    st.caption(f"🌱 Status siewu: **{next_soil_milestone(soil_3d_val)}**")
+    s2.metric(
+        "Bilans wody (3 dni)",
+        fmt_num(stats_3d_row["bal_3d"], " mm")
+        if int(stats_3d_row["bal_days"]) > 0
+        else "brak",
+        help="Marzec/październik: alert poniżej -6 mm | kwiecień–wrzesień: poniżej -10 mm.",
+    )
+    fungal_days = int(stats_3d_row["fungal_days"])
+    fungal_label = (
+        f"{fungal_days}/3 dni"
+        if 6 <= today.month <= 9
+        else f"{fungal_days}/3 (uśpione)"
+    )
+    s3.metric(
+        "Ryzyko grzybowe (3 dni)",
+        fungal_label,
+        help="Dni z wilgotnością ≥80%, opadem ≥1 mm, temp. max 15–28°C i min ≥10°C (alert od 2/3 dni, czerwiec–wrzesień).",
+    )
+
+    st.divider()
+
+    range_options = {
+        "Ostatnie 7 dni + prognoza": 7,
+        "Ostatnie 14 dni + prognoza": 14,
+        "Ostatnie 30 dni + prognoza": 30,
+        "Wszystkie dane": None,
+    }
+    selected_range = st.radio(
+        "Zakres wykresów i tabeli",
+        list(range_options.keys()),
+        index=1,
+        horizontal=True,
+        key="weather_range",
+    )
+    days_back = range_options[selected_range]
+
+    if days_back is not None:
+        w_df = fetch_df(
+            """
+            SELECT weather_date, temp_min, temp_max, precipitation_mm, et0_mm,
+                   water_balance_mm, wind_gusts_max_kmh, wind_speed_mean_kmh,
+                   soil_temp_6cm_mean, soil_moisture_3_9cm_mean, humidity_mean,
+                   weather_code, is_forecast, fetched_at
+            FROM weather_daily
+            WHERE weather_date >= %s
+            ORDER BY weather_date ASC;
+            """,
+            (today - datetime.timedelta(days=days_back),),
+        )
+    else:
+        w_df = fetch_df(
+            """
+            SELECT weather_date, temp_min, temp_max, precipitation_mm, et0_mm,
+                   water_balance_mm, wind_gusts_max_kmh, wind_speed_mean_kmh,
+                   soil_temp_6cm_mean, soil_moisture_3_9cm_mean, humidity_mean,
+                   weather_code, is_forecast, fetched_at
+            FROM weather_daily
+            ORDER BY weather_date ASC;
+            """
+        )
+
+    if w_df.empty:
+        st.info("Tabela `weather_daily` jest jeszcze pusta — uruchom DAG `gardenos_weather_and_alerts`.")
+    else:
+        numeric_cols = [
+            "temp_min", "temp_max", "precipitation_mm", "et0_mm",
+            "water_balance_mm", "wind_gusts_max_kmh", "wind_speed_mean_kmh",
+            "soil_temp_6cm_mean", "soil_moisture_3_9cm_mean", "humidity_mean",
+        ]
+        for col in numeric_cols:
+            w_df[col] = pd.to_numeric(w_df[col], errors="coerce")
+
+        w_df["date_dt"] = pd.to_datetime(w_df["weather_date"])
+        w_df["cum_balance_mm"] = w_df["water_balance_mm"].fillna(0.0).cumsum()
+
+        # --- Wykres 1: Temperatura powietrza i gleby ---
+        st.subheader("🌡️ Temperatura powietrza i gleby (6 cm)")
+        fig_temp = go.Figure()
+        fig_temp.add_trace(
+            go.Scatter(
+                x=w_df["date_dt"],
+                y=w_df["temp_min"],
+                mode="lines+markers",
+                name="Temp. min (°C)",
+                line=dict(color="#2980B9", width=2),
+                marker=dict(size=5),
+                hovertemplate="%{y:.1f}°C<extra>Min</extra>",
+            )
+        )
+        fig_temp.add_trace(
+            go.Scatter(
+                x=w_df["date_dt"],
+                y=w_df["temp_max"],
+                mode="lines+markers",
+                name="Temp. max (°C)",
+                line=dict(color="#E67E22", width=2),
+                marker=dict(size=5),
+                fill="tonexty",
+                fillcolor="rgba(230, 126, 34, 0.16)",
+                hovertemplate="%{y:.1f}°C<extra>Max</extra>",
+            )
+        )
+        fig_temp.add_trace(
+            go.Scatter(
+                x=w_df["date_dt"],
+                y=w_df["soil_temp_6cm_mean"],
+                mode="lines+markers",
+                name="Gleba 6 cm (°C)",
+                line=dict(color="#2ECC71", width=2.8),
+                marker=dict(size=5),
+                hovertemplate="%{y:.1f}°C<extra>Gleba 6 cm</extra>",
+            )
+        )
+
+        # Linie progowe temperatury gleby do siewu i 0°C
+        fig_temp.add_hline(
+            y=0,
+            line_dash="dot",
+            line_color="rgba(52, 152, 219, 0.6)",
+            annotation_text="0°C",
+            annotation_position="bottom right",
+        )
+        for thresh, lbl, col in [
+            (5, "5°C przedplon", "rgba(46, 204, 113, 0.65)"),
+            (10, "10°C buraki/fasolka", "rgba(241, 196, 15, 0.75)"),
+            (15, "15°C ciepłolubne", "rgba(231, 76, 60, 0.65)"),
+        ]:
+            fig_temp.add_hline(
+                y=thresh,
+                line_dash="dash",
+                line_color=col,
+                line_width=1,
+                annotation_text=lbl,
+                annotation_position="top right",
+                annotation_font_size=10,
+            )
+
+        add_today_line(fig_temp, today, w_df["date_dt"])
+        fig_temp.update_layout(
+            height=360,
+            hovermode="x unified",
+            margin=dict(l=10, r=15, t=55, b=10),
+            yaxis_title="°C",
+            legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig_temp, use_container_width=True)
+
+        # --- Wykres 2: Opady, parowanie ET0 i bilans wodny ---
+        st.subheader("💧 Opady, parowanie (ET0) i skumulowany bilans")
+        fig_water = make_subplots(specs=[[{"secondary_y": True}]])
+        fig_water.add_trace(
+            go.Bar(
+                x=w_df["date_dt"],
+                y=w_df["precipitation_mm"],
+                name="Opady (mm)",
+                marker_color="#3498DB",
+                hovertemplate="%{y:.1f} mm<extra>Opady</extra>",
+            ),
+            secondary_y=False,
+        )
+        fig_water.add_trace(
+            go.Bar(
+                x=w_df["date_dt"],
+                y=w_df["et0_mm"],
+                name="Parowanie ET0 (mm)",
+                marker_color="#F39C12",
+                opacity=0.8,
+                hovertemplate="%{y:.1f} mm<extra>ET0</extra>",
+            ),
+            secondary_y=False,
+        )
+        fig_water.add_trace(
+            go.Scatter(
+                x=w_df["date_dt"],
+                y=w_df["cum_balance_mm"],
+                mode="lines+markers",
+                name="Bilans skumul. (mm)",
+                line=dict(color="#1ABC9C", width=2.5),
+                marker=dict(size=5),
+                hovertemplate="%{y:.1f} mm<extra>Bilans skumul.</extra>",
+            ),
+            secondary_y=True,
+        )
+        add_today_line(fig_water, today, w_df["date_dt"])
+        fig_water.update_layout(
+            barmode="group",
+            height=350,
+            hovermode="x unified",
+            margin=dict(l=10, r=15, t=55, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0),
+        )
+        fig_water.update_yaxes(title_text="mm / dzień", secondary_y=False)
+        fig_water.update_yaxes(title_text="Bilans skumul. (mm)", secondary_y=True)
+        st.plotly_chart(fig_water, use_container_width=True)
+
+        # --- Wykres 3: Wiatr dzienny i porywy ---
+        st.subheader("💨 Wiatr dzienny (6:00–20:00) i porywy")
+        show_storm_lines = st.checkbox(
+            "Pokaż progi silnego wiatru i wichury (70 / 90 km/h)",
+            value=False,
+            key="show_storm_lines",
+        )
+        fig_wind = go.Figure()
+        fig_wind.add_trace(
+            go.Bar(
+                x=w_df["date_dt"],
+                y=w_df["wind_gusts_max_kmh"],
+                name="Porywy max (km/h)",
+                marker_color="rgba(155, 89, 182, 0.55)",
+                hovertemplate="%{y:.0f} km/h<extra>Porywy max</extra>",
+            )
+        )
+        fig_wind.add_trace(
+            go.Scatter(
+                x=w_df["date_dt"],
+                y=w_df["wind_speed_mean_kmh"],
+                mode="lines+markers",
+                name="Wiatr śr. 6–20 (km/h)",
+                line=dict(color="#1F618D", width=2.5),
+                marker=dict(size=6),
+                hovertemplate="%{y:.1f} km/h<extra>Śr. 6–20</extra>",
+            )
+        )
+
+        gust_max_val = w_df["wind_gusts_max_kmh"].max(skipna=True)
+        avg_max_val = w_df["wind_speed_mean_kmh"].max(skipna=True)
+        peak_wind = max(
+            float(gust_max_val) if pd.notna(gust_max_val) else 0.0,
+            float(avg_max_val) if pd.notna(avg_max_val) else 0.0,
+        )
+
+        wind_thresholds = [
+            (14.4, "14,4 limit oprysku", "#2ECC71"),
+            (18.0, "18 antyznoszenie", "#F39C12"),
+            (50.0, "50 zabezpiecz ogród", "#E67E22"),
+        ]
+        if show_storm_lines or peak_wind >= 55.0:
+            wind_thresholds.append((70.0, "70 IMGW st. 1", "#E74C3C"))
+        if show_storm_lines or peak_wind >= 75.0:
+            wind_thresholds.append((90.0, "90 wichura", "#922B21"))
+
+        for w_val, w_lbl, w_col in wind_thresholds:
+            fig_wind.add_hline(
+                y=w_val,
+                line_dash="dash",
+                line_color=w_col,
+                line_width=1.2,
+                annotation_text=w_lbl,
+                annotation_position="top left",
+                annotation_font_size=10,
+            )
+
+        add_today_line(fig_wind, today, w_df["date_dt"])
+        fig_wind.update_layout(
+            height=350,
+            hovermode="x unified",
+            margin=dict(l=10, r=15, t=55, b=10),
+            yaxis_title="km/h",
+            legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig_wind, use_container_width=True)
+
+        # --- Wykres 4: Wilgotność powietrza i gleby ---
+        st.subheader("🍄 Wilgotność powietrza i gleby (3–9 cm)")
+        fig_hum = make_subplots(specs=[[{"secondary_y": True}]])
+        fig_hum.add_trace(
+            go.Scatter(
+                x=w_df["date_dt"],
+                y=w_df["humidity_mean"],
+                mode="lines+markers",
+                name="Wilgotność pow. (%)",
+                line=dict(color="#5DADE2", width=2.4),
+                marker=dict(size=5),
+                hovertemplate="%{y:.0f}%<extra>Powietrze</extra>",
+            ),
+            secondary_y=False,
+        )
+        fig_hum.add_trace(
+            go.Scatter(
+                x=w_df["date_dt"],
+                y=w_df["soil_moisture_3_9cm_mean"],
+                mode="lines+markers",
+                name="Wilgotność gleby (m³/m³)",
+                line=dict(color="#8D6E63", width=2.4),
+                marker=dict(size=5),
+                hovertemplate="%{y:.3f} m³/m³<extra>Gleba 3–9 cm</extra>",
+            ),
+            secondary_y=True,
+        )
+        fig_hum.add_hline(
+            y=80,
+            line_dash="dash",
+            line_color="#E74C3C",
+            line_width=1.2,
+            annotation_text="Próg grzybowy (80%)",
+            annotation_position="top left",
+            annotation_font_size=10,
+            secondary_y=False,
+        )
+        add_today_line(fig_hum, today, w_df["date_dt"])
+        fig_hum.update_layout(
+            height=330,
+            hovermode="x unified",
+            margin=dict(l=10, r=15, t=55, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0),
+        )
+        fig_hum.update_yaxes(title_text="Powietrze (%)", range=[0, 105], secondary_y=False)
+        fig_hum.update_yaxes(title_text="Gleba (m³/m³)", secondary_y=True)
+        st.plotly_chart(fig_hum, use_container_width=True)
+
+        # --- Tabela szczegółowa ---
+        st.subheader("📅 Tabela dni i prognoza")
+        table_df = pd.DataFrame(
+            {
+                "Data": w_df["weather_date"].apply(lambda d: d.strftime("%d.%m.%Y")),
+                "Dzień": w_df["weather_date"].apply(lambda d: WEEKDAY_SHORT[d.weekday()]),
+                "Pogoda": w_df["weather_code"].apply(wmo_label),
+                "Min °C": w_df["temp_min"].round(1),
+                "Max °C": w_df["temp_max"].round(1),
+                "Gleba °C": w_df["soil_temp_6cm_mean"].round(1),
+                "Opady mm": w_df["precipitation_mm"].round(1),
+                "Bilans mm": w_df["water_balance_mm"].round(1),
+                "Wiatr śr.": w_df["wind_speed_mean_kmh"].round(1),
+                "Porywy": w_df["wind_gusts_max_kmh"].round(0),
+                "Wilg. %": w_df["humidity_mean"].round(0),
+                "Gleba m³/m³": w_df["soil_moisture_3_9cm_mean"].round(3),
+                "Typ": w_df["is_forecast"].map({True: "Prognoza", False: "Historia"}).fillna("—"),
+            }
+        )
+        st.dataframe(table_df, hide_index=True, use_container_width=True)
+
+        last_fetch = w_df["fetched_at"].dropna()
+        if not last_fetch.empty:
+            st.caption(f"Ostatnia aktualizacja z Open-Meteo: {format_dt_warsaw(last_fetch.max())}")
+
+    # --- Historia ostrzeżeń IMGW ---
+    with st.expander("📜 Historia ostrzeżeń IMGW (ostatnie 20)"):
+        alerts_hist_df = fetch_df(
+            """
+            SELECT event_name, severity, probability, valid_from, valid_to,
+                   notified_at, description
+            FROM weather_alerts
+            ORDER BY valid_from DESC NULLS LAST, fetched_at DESC
+            LIMIT 20;
+            """
+        )
+        if alerts_hist_df.empty:
+            st.caption("Brak zapisanych ostrzeżeń IMGW w bazie.")
+        else:
+            hist_table = pd.DataFrame(
+                {
+                    "Zdarzenie": alerts_hist_df["event_name"],
+                    "St.": alerts_hist_df["severity"],
+                    "Prawdop. %": alerts_hist_df["probability"],
+                    "Od": alerts_hist_df["valid_from"].apply(format_dt_warsaw),
+                    "Do": alerts_hist_df["valid_to"].apply(format_dt_warsaw),
+                    "Wysłano na Discorda": alerts_hist_df["notified_at"].apply(
+                        lambda x: format_dt_warsaw(x) if pd.notna(x) else "Nie"
+                    ),
+                    "Opis": alerts_hist_df["description"].fillna(""),
+                }
+            )
+            st.dataframe(hist_table, hide_index=True, use_container_width=True)
+
+# ---------- TAB 3: PLANER ----------
 with tab_planer:
     with st.expander("➕ Dodaj nowe zadanie"):
         target_choices = ["(Wpisz własną nazwę)"] + list(plant_options.keys())
@@ -315,16 +1007,16 @@ with tab_planer:
                 "Rok",
                 min_value=2025,
                 max_value=2035,
-                value=datetime.date.today().year,
+                value=today.year,
                 step=1,
             )
             task_month_name = tc2.selectbox(
                 "Miesiąc",
                 [MONTH_NAMES[m] for m in range(1, 13)],
-                index=datetime.date.today().month - 1,
+                index=today.month - 1,
             )
 
-            default_week = datetime.date.today().isocalendar()[1]
+            default_week = today.isocalendar()[1]
             tw1, tw2 = st.columns(2)
             week_start = tw1.number_input(
                 "Tydzień od", min_value=1, max_value=53, value=default_week, step=1
@@ -385,7 +1077,7 @@ with tab_planer:
     years = (
         [int(y) for y in years_df["year"].tolist()]
         if not years_df.empty
-        else [datetime.date.today().year]
+        else [today.year]
     )
 
     col1, col2 = st.columns(2)
@@ -429,7 +1121,7 @@ with tab_planer:
                 args=(int(row.id),),
             )
 
-# ---------- TAB 3: ZBIORY ----------
+# ---------- TAB 4: ZBIORY ----------
 with tab_zbiory:
     st.subheader("Dodaj zbiór")
     chosen_label = st.selectbox(
@@ -442,7 +1134,7 @@ with tab_zbiory:
     )
 
     with st.form("add_harvest_form", clear_on_submit=True):
-        harvest_date = st.date_input("Data zbioru", value=datetime.date.today())
+        harvest_date = st.date_input("Data zbioru", value=today)
         if unit == "g":
             qty = st.number_input(
                 "Ilość (g)", min_value=1.0, value=250.0, step=10.0, format="%.0f"
@@ -488,7 +1180,7 @@ with tab_zbiory:
     )
     st.dataframe(recent_h, hide_index=True)
 
-# ---------- TAB 4: KOSZTY ----------
+# ---------- TAB 5: KOSZTY ----------
 with tab_koszty:
     st.subheader("Dodaj wydatek")
     cat_label = st.radio("Kategoria", ["Roślina", "Infrastruktura"], horizontal=True)
@@ -502,7 +1194,7 @@ with tab_koszty:
         cost_plant_id, _ = plant_options[c_label]
 
     with st.form("add_cost_form", clear_on_submit=True):
-        cost_date = st.date_input("Data zakupu", value=datetime.date.today())
+        cost_date = st.date_input("Data zakupu", value=today)
         amount = st.number_input(
             "Kwota (zł)", min_value=0.01, value=10.0, step=1.0, format="%.2f"
         )
@@ -545,7 +1237,7 @@ with tab_koszty:
     )
     st.dataframe(recent_c, hide_index=True)
 
-# ---------- TAB 5: CENNIK I ROŚLINY ----------
+# ---------- TAB 6: CENNIK I ROŚLINY ----------
 with tab_cennik:
     if "plant_added_msg" in st.session_state:
         st.success(st.session_state.pop("plant_added_msg"))
@@ -557,7 +1249,7 @@ with tab_cennik:
             "Rok cennika",
             min_value=2025,
             max_value=2035,
-            value=datetime.date.today().year,
+            value=today.year,
             step=1,
             key="price_year_input",
         )
