@@ -553,7 +553,7 @@ if not today_tomorrow_df.empty:
 
 spray_level, spray_text = evaluate_spray_window(today_row, tomorrow_row, today)
 
-tab_dashboard, tab_pogoda, tab_planer, tab_zbiory, tab_koszty, tab_cennik = st.tabs(
+tab_dashboard, tab_pogoda, tab_mapa, tab_planer, tab_zbiory, tab_koszty, tab_cennik = st.tabs(
     ["📊 Dashboard", "🌤️ Pogoda", "🗺️ Mapa ogrodu", "✅ Planer", "🧺 Zbiory", "💸 Koszty", "🏷️ Cennik"]
 )
 
