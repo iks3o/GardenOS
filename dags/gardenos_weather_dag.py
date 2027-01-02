@@ -380,7 +380,7 @@ def send_discord_notifications(**context):
                             color=COLOR_RED,
                         )
                     )
-                elif gust_val >= 50.0:
+                elif 5 <= w_date.month <= 9 and gust_val >= 50.0:
                     embeds.append(
                         make_embed(
                             title=f"💨 Zabezpiecz ogród ({day_lbl}, {date_txt})",
@@ -392,7 +392,11 @@ def send_discord_notifications(**context):
                             color=COLOR_ORANGE,
                         )
                     )
-                elif delicate_plants_enabled and gust_val >= 35.0:
+                elif (
+                    delicate_plants_enabled
+                    and 5 <= w_date.month <= 9
+                    and gust_val >= 35.0
+                ):
                     embeds.append(
                         make_embed(
                             title=f"🍃 Delikatne rośliny / taras ({day_lbl}, {date_txt})",
@@ -402,6 +406,22 @@ def send_discord_notifications(**context):
                                 f"i donice na nieosłoniętym balkonie."
                             ),
                             color=COLOR_PURPLE,
+                        )
+                    )
+                elif (
+                    w_date.month not in (5, 6, 7, 8, 9)
+                    and gust_val >= 50.0
+                    and t_min is not None
+                    and float(t_min) <= -5.0
+                ):
+                    embeds.append(
+                        make_embed(
+                            title=f"🥶💨 Mroźny wiatr ({day_lbl}, {date_txt})",
+                            description=(
+                                f"Porywy do **{gust_txt}** przy min. **{float(t_min):.1f}°C**.\n"
+                                f"Sprawdź, czy agrowłóknina i okrycia wrażliwych roślin są dobrze dociśnięte."
+                            ),
+                            color=COLOR_BLUE,
                         )
                     )
 
