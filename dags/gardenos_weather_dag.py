@@ -723,7 +723,7 @@ def send_discord_notifications(**context):
                 if alert_embeds and reports_webhook == alert_webhook:
                     time.sleep(0.5)
                 report_greeting = (
-                    f"**Dżeźdź.** To ja, Midgu. Zapraszam na raport i Planer na **{today.strftime('%d.%m.%Y')}**:"
+                    f"**Dżeźdź.** To ja, Starszy Kolega. Zapraszam na raport i Planer na **{today.strftime('%d.%m.%Y')}**:"
                 )
                 send_embeds_to_discord(reports_webhook, report_greeting, report_embeds)
                 print(f"Wysłano {len(report_embeds)} kart(y) na kanał raportów.")
