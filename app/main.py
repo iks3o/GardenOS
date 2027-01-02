@@ -127,7 +127,7 @@ plants_df = fetch_df(
     "SELECT id, species, variety, default_unit FROM plants ORDER BY species, variety;"
 )
 plant_options = {
-    f"{row.species} – {row.variety}": (int(row.id), row.default_unit)
+    f"{row.species} {row.variety}": (int(row.id), row.default_unit)
     for row in plants_df.itertuples()
 }
 
@@ -247,7 +247,7 @@ with tab_dashboard:
             # --- Karta pojedynczej rośliny ---
             st.subheader("Zysk na wybranej roślinie")
             plant_sum_df["label"] = (
-                plant_sum_df["species"] + " – " + plant_sum_df["variety"]
+                plant_sum_df["species"] + " " + plant_sum_df["variety"]
             )
             chosen_dash_plant = st.selectbox(
                 "Wybierz roślinę",
