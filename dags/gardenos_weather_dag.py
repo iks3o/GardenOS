@@ -72,6 +72,20 @@ def make_embed(
     return embed
 
 
+def send_embeds_to_discord(webhook_url: str, greeting: str, embeds: list):
+    if not embeds:
+        return
+    # Discord pozwala maksymalnie na 10 kart (embeds) w jednej wiadomości
+    for i in range(0, len(embeds), 10):
+        payload = {"embeds": embeds[i : i + 10]}
+        if i == 0:
+            payload["content"] = greeting
+        else:
+            time.sleep(0.5)
+        resp = requests.post(webhook_url, json=payload, timeout=15)
+        resp.raise_for_status()
+
+
 def fetch_and_load_open_meteo():
     lat = float(Variable.get("gardenos_lat").strip().replace(",", "."))
     lon = float(Variable.get("gardenos_lon").strip().replace(",", "."))
@@ -259,7 +273,11 @@ def fetch_and_load_imgw_alerts():
 
 
 def send_discord_notifications(**context):
-    webhook_url = Variable.get("gardenos_discord_webhook_secret").strip()
+    alert_webhook = Variable.get("gardenos_discord_webhook_secret").strip()
+    reports_webhook = (
+        Variable.get("gardenos_discord_reports_webhook_secret", default_var="").strip()
+        or alert_webhook
+    )
     delicate_plants_enabled = Variable.get(
         "gardenos_wind_delicate_alert", default_var="false"
     ).strip().lower() in ("true", "1", "yes", "tak")
@@ -270,7 +288,8 @@ def send_discord_notifications(**context):
     today = datetime.now(WARSAW_TZ).date()
     tomorrow = today + timedelta(days=1)
 
-    embeds = []
+    alert_embeds = []
+    report_embeds = []
     notified_alert_ids = []
     sent_alert_keys = []
     has_urgent = False
@@ -278,6 +297,8 @@ def send_discord_notifications(**context):
     conn = get_pg_conn()
     try:
         with conn.cursor() as cur:
+            # --- KANAŁ ALERTÓW ---
+
             # 1. Nowe ostrzeżenia IMGW (jeszcze niewysłane)
             cur.execute(
                 """
@@ -297,7 +318,7 @@ def send_discord_notifications(**context):
                     else "brak danych"
                 )
                 short_desc = (desc or "")[:600]
-                embeds.append(
+                alert_embeds.append(
                     make_embed(
                         title=f"⚠️ IMGW (st. {sev or '?'}) — {event}",
                         description=f"Ważne do: **{v_to_txt}**\n{short_desc}",
@@ -332,7 +353,7 @@ def send_discord_notifications(**context):
                 if t_min is not None and float(t_min) <= frost_threshold:
                     day_lbl = "Dzisiaj" if w_date == today else "Jutro"
                     t_max_txt = f"{float(t_max):.1f}°C" if t_max is not None else "brak"
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title=f"🥶 {frost_title} ({day_lbl}, {w_date.strftime('%d.%m')})",
                             description=(
@@ -343,7 +364,7 @@ def send_discord_notifications(**context):
                         )
                     )
 
-            # 3. Trzystopniowy alert wiatrowy (50 / 70 / 90+ km/h) + opcjonalny 35 km/h
+            # 3. Trzystopniowy alert wiatrowy (50 km/h maj–wrzesień; mroźny wiatr poza sezonem; 70 / 90+ cały rok)
             for w_date, t_min, t_max, precip, wind_g, wind_avg, soil_t, hum in forecast_rows:
                 if wind_g is None and wind_avg is None:
                     continue
@@ -356,7 +377,7 @@ def send_discord_notifications(**context):
 
                 if gust_val >= 90.0:
                     has_urgent = True
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title=f"🌪️ Alarm krytyczny: Wichura ({day_lbl}, {date_txt})",
                             description=(
@@ -369,7 +390,7 @@ def send_discord_notifications(**context):
                     )
                 elif gust_val >= 70.0 or avg_val >= 55.0:
                     has_urgent = True
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title=f"🚨 Alert pilny: Silny wiatr ({day_lbl}, {date_txt})",
                             description=(
@@ -381,7 +402,7 @@ def send_discord_notifications(**context):
                         )
                     )
                 elif 5 <= w_date.month <= 9 and gust_val >= 50.0:
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title=f"💨 Zabezpiecz ogród ({day_lbl}, {date_txt})",
                             description=(
@@ -397,7 +418,7 @@ def send_discord_notifications(**context):
                     and 5 <= w_date.month <= 9
                     and gust_val >= 35.0
                 ):
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title=f"🍃 Delikatne rośliny / taras ({day_lbl}, {date_txt})",
                             description=(
@@ -414,7 +435,7 @@ def send_discord_notifications(**context):
                     and t_min is not None
                     and float(t_min) <= -5.0
                 ):
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title=f"🥶💨 Mroźny wiatr ({day_lbl}, {date_txt})",
                             description=(
@@ -443,7 +464,7 @@ def send_discord_notifications(**context):
                 )
                 deficit_threshold = -6.0 if today.month in (3, 10) else -10.0
                 if bal_3d < deficit_threshold and today_precip < 2.0:
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title="💧 Przypomnienie o podlewaniu",
                             description=(
@@ -476,7 +497,7 @@ def send_discord_notifications(**context):
                         key = f"soil_milestone_{tag}_{today.year}"
                         if avg_soil_f >= thresh and can_send_alert(cur, key):
                             sent_alert_keys.append(key)
-                            embeds.append(
+                            alert_embeds.append(
                                 make_embed(
                                     title=f"🌱 Gleba przekroczyła {tag}°C!",
                                     description=(
@@ -505,7 +526,7 @@ def send_discord_notifications(**context):
                 if risky_days >= 2 and can_send_alert(cur, "fungal_risk", cooldown_days=3):
                     has_urgent = True
                     sent_alert_keys.append("fungal_risk")
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title="🍄 Wysokie ryzyko chorób grzybowych",
                             description=(
@@ -544,7 +565,7 @@ def send_discord_notifications(**context):
                             f"Akceptowalne warunki (śr. 6–20: **{wind_avg_today:.1f} km/h**, "
                             f"poniżej limitu 14,4 km/h)."
                         )
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title="🧴 Dobre okno na opryski / nawożenie dolistne",
                             description=(
@@ -570,7 +591,7 @@ def send_discord_notifications(**context):
                             "Powyżej limitu 18 km/h — odłóż opryski, nawet przy użyciu "
                             "dyszy ograniczających znoszenie."
                         )
-                    embeds.append(
+                    alert_embeds.append(
                         make_embed(
                             title="🚫 Niekorzystne warunki do oprysku",
                             description=(
@@ -580,6 +601,8 @@ def send_discord_notifications(**context):
                             color=COLOR_ORANGE,
                         )
                     )
+
+            # --- KANAŁ RAPORTÓW I PLANERA ---
 
             # 8a. Niedzielne podsumowanie zadań z Planera na nadchodzący tydzień
             if today.weekday() == 6 or force_summary:
@@ -599,7 +622,7 @@ def send_discord_notifications(**context):
                 week_tasks = cur.fetchall()
                 if week_tasks:
                     lines = [f"• **{t}** — {a}" for t, a in week_tasks]
-                    embeds.append(
+                    report_embeds.append(
                         make_embed(
                             title=f"📋 Planer na tydzień T{iso_week} ({iso_year})",
                             description="\n".join(lines),
@@ -624,7 +647,7 @@ def send_discord_notifications(**context):
                 open_tasks = cur.fetchall()
                 if open_tasks:
                     lines = [f"• **{t}** — {a}" for t, a in open_tasks]
-                    embeds.append(
+                    report_embeds.append(
                         make_embed(
                             title=f"⏰ Przed weekendem w T{iso_week} zostało jeszcze",
                             description="\n".join(lines),
@@ -642,7 +665,7 @@ def send_discord_notifications(**context):
                 hum_txt = f"{float(hum):.0f}%" if hum is not None else "brak"
                 gust_txt = f"{float(wind_g):.0f} km/h" if wind_g is not None else "brak"
                 avg_txt = f"{float(wind_avg):.1f} km/h" if wind_avg is not None else "brak"
-                embeds.append(
+                report_embeds.append(
                     make_embed(
                         title=f"🌤️ Raport testowy GardenOS ({w_date.strftime('%d.%m.%Y')})",
                         description=None,
@@ -658,50 +681,52 @@ def send_discord_notifications(**context):
                     )
                 )
 
-            if not embeds:
-                print("Brak alertów do wysłania na Discorda.")
+            if not alert_embeds and not report_embeds:
+                print("Brak alertów ani raportów do wysłania na Discorda.")
                 return
 
-            greeting = (
-                f"**Dzie-nie-nie-UWAGA!!!** To ja, Midgu. Przekazuję pilne informacje na **{today.strftime('%d.%m.%Y')}**:"
-                if has_urgent
-                else f"**Dżeźdź.** To ja, Midgu. Zapraszam na raport ogrodowy na **{today.strftime('%d.%m.%Y')}**:"
-            )
+            # Wysyłka na kanał alertów
+            if alert_embeds:
+                alert_greeting = (
+                    f"**Dzie-nie-nie-UWAGA!!!** To ja, Midgu. Przekazuję pilne alerty na **{today.strftime('%d.%m.%Y')}**:"
+                    if has_urgent
+                    else f"**Dżeźdź.** To ja, Midgu. Przekazuję alerty ogrodowe na **{today.strftime('%d.%m.%Y')}**:"
+                )
+                send_embeds_to_discord(alert_webhook, alert_greeting, alert_embeds)
+                print(f"Wysłano {len(alert_embeds)} kart(y) na kanał alertów.")
 
-            # Discord pozwala maksymalnie na 10 kart (embeds) w jednej wiadomości
-            for i in range(0, len(embeds), 10):
-                payload = {"embeds": embeds[i : i + 10]}
-                if i == 0:
-                    payload["content"] = greeting
-                else:
+                if notified_alert_ids:
+                    cur.execute(
+                        """
+                        UPDATE weather_alerts
+                        SET notified_at = NOW()
+                        WHERE alert_id = ANY(%s);
+                        """,
+                        (notified_alert_ids,),
+                    )
+
+                if sent_alert_keys:
+                    cur.executemany(
+                        """
+                        INSERT INTO alert_history (alert_key, last_sent_at)
+                        VALUES (%s, NOW())
+                        ON CONFLICT (alert_key) DO UPDATE SET last_sent_at = NOW();
+                        """,
+                        [(k,) for k in sent_alert_keys],
+                    )
+
+                if notified_alert_ids or sent_alert_keys:
+                    conn.commit()
+
+            # Wysyłka na kanał raportów i Planera
+            if report_embeds:
+                if alert_embeds and reports_webhook == alert_webhook:
                     time.sleep(0.5)
-                resp = requests.post(webhook_url, json=payload, timeout=15)
-                resp.raise_for_status()
-
-            print(f"Wysłano {len(embeds)} kart(y) na Discorda.")
-
-            if notified_alert_ids:
-                cur.execute(
-                    """
-                    UPDATE weather_alerts
-                    SET notified_at = NOW()
-                    WHERE alert_id = ANY(%s);
-                    """,
-                    (notified_alert_ids,),
+                report_greeting = (
+                    f"**Dżeźdź.** To ja, Midgu. Zapraszam na raport i Planer na **{today.strftime('%d.%m.%Y')}**:"
                 )
-
-            if sent_alert_keys:
-                cur.executemany(
-                    """
-                    INSERT INTO alert_history (alert_key, last_sent_at)
-                    VALUES (%s, NOW())
-                    ON CONFLICT (alert_key) DO UPDATE SET last_sent_at = NOW();
-                    """,
-                    [(k,) for k in sent_alert_keys],
-                )
-
-            if notified_alert_ids or sent_alert_keys:
-                conn.commit()
+                send_embeds_to_discord(reports_webhook, report_greeting, report_embeds)
+                print(f"Wysłano {len(report_embeds)} kart(y) na kanał raportów.")
     finally:
         conn.close()
 
