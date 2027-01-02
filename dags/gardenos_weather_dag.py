@@ -231,7 +231,7 @@ def send_discord_notifications(**context):
                 )
                 short_desc = (desc or "")[:280]
                 messages.append(
-                    f"⚠️ **IMGW (st. {sev or '?'}) — {event}**\n"
+                    f"⚠️ **Dzie-nie-nie-UWAGA!!!** **IMGW (st. {sev or '?'}) — {event}**\n"
                     f"Ważne do: {v_to_txt}\n{short_desc}"
                 )
 
@@ -250,12 +250,12 @@ def send_discord_notifications(**context):
                 if t_min is not None and float(t_min) <= 2.0:
                     day_lbl = "Dzisiaj" if w_date == today else "Jutro"
                     messages.append(
-                        f"🥶 **Alert przymrozkowy ({day_lbl}, {w_date.strftime('%d.%m')}):** "
+                        f"🥶 **Dzieńdobry.** **Alert przymrozkowy ({day_lbl}, {w_date.strftime('%d.%m')}):** "
                         f"min. **{float(t_min):.1f}°C** (max {float(t_max):.1f}°C)"
                     )
 
             # 3. Deficyt wody z ostatnich 3 dni (aktywny w sezonie: kwiecień–wrzesień)
-            if 4 <= today.month <= 9:
+            if 3 <= today.month <= 10:
                 cur.execute(
                     """
                     SELECT COALESCE(SUM(water_balance_mm), 0)
@@ -270,9 +270,10 @@ def send_discord_notifications(**context):
                     if forecast_rows and forecast_rows[0][3] is not None
                     else 0.0
                 )
-                if bal_3d < -10.0 and today_precip < 2.0:
+                deficit_threshold = -6.0 if today.month in (3, 10) else -10.0
+                if bal_3d < deficit_threshold and today_precip < 2.0:
                     messages.append(
-                        f"💧 **Przypomnienie o podlewaniu:** bilans wodny z 3 dni to "
+                        f"💧 **Dzieńdobry.** **Przypomnienie o podlewaniu:** bilans wodny z 3 dni to "
                         f"**{bal_3d:.1f} mm**, a na dziś prognoza opadów to {today_precip:.1f} mm."
                     )
 
@@ -295,7 +296,7 @@ def send_discord_notifications(**context):
                 if week_tasks:
                     lines = [f"• **{t}** — {a}" for t, a in week_tasks]
                     messages.append(
-                        f"📋 **Planer na tydzień T{iso_week} ({iso_year}):**\n"
+                        f"📋 **Dzieńdobry.** To ja, Midgu. **Planer na tydzień T{iso_week} ({iso_year}):**\n"
                         + "\n".join(lines)
                     )
 
