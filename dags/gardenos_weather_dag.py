@@ -1,3 +1,4 @@
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -13,6 +14,13 @@ from dateutil.tz import gettz
 WARSAW_TZ = gettz("Europe/Warsaw")
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 IMGW_WARNINGS_URL = "https://danepubliczne.imgw.pl/api/data/warningsmeteo"
+
+COLOR_RED = 0xE74C3C
+COLOR_ORANGE = 0xF39C12
+COLOR_BLUE = 0x3498DB
+COLOR_GREEN = 0x2ECC71
+COLOR_PURPLE = 0x9B59B6
+COLOR_TEAL = 0x1ABC9C
 
 
 def get_pg_conn():
@@ -48,6 +56,20 @@ def can_send_alert(cur, alert_key: str, cooldown_days: Optional[int] = None) -> 
     if cooldown_days is None:
         return False
     return (datetime.now(WARSAW_TZ) - row[0]) >= timedelta(days=cooldown_days)
+
+
+def make_embed(
+    title: str, description: Optional[str], color: int, fields=None
+) -> dict:
+    embed = {
+        "title": title[:256],
+        "color": color,
+    }
+    if description:
+        embed["description"] = description[:4000]
+    if fields:
+        embed["fields"] = fields
+    return embed
 
 
 def fetch_and_load_open_meteo():
@@ -101,7 +123,11 @@ def fetch_and_load_open_meteo():
             soil_moist_by_day[day_str].append(float(soil_moists[idx]))
         if idx < len(humidities) and humidities[idx] is not None:
             humidity_by_day[day_str].append(float(humidities[idx]))
-        if 6 <= hour <= 20 and idx < len(wind_speeds) and wind_speeds[idx] is not None:
+        if (
+            6 <= hour <= 20
+            and idx < len(wind_speeds)
+            and wind_speeds[idx] is not None
+        ):
             wind_speed_by_day[day_str].append(float(wind_speeds[idx]))
 
     daily = payload["daily"]
@@ -244,9 +270,10 @@ def send_discord_notifications(**context):
     today = datetime.now(WARSAW_TZ).date()
     tomorrow = today + timedelta(days=1)
 
-    messages = []
+    embeds = []
     notified_alert_ids = []
     sent_alert_keys = []
+    has_urgent = False
 
     conn = get_pg_conn()
     try:
@@ -262,16 +289,20 @@ def send_discord_notifications(**context):
                 """
             )
             for alert_id, event, sev, v_from, v_to, desc in cur.fetchall():
+                has_urgent = True
                 notified_alert_ids.append(alert_id)
                 v_to_txt = (
                     v_to.astimezone(WARSAW_TZ).strftime("%d.%m %H:%M")
                     if v_to
                     else "brak danych"
                 )
-                short_desc = (desc or "")[:280]
-                messages.append(
-                    f"⚠️ **Dzie-nie-nie-UWAGA!!!** **IMGW (st. {sev or '?'}) — {event}**\n"
-                    f"Ważne do: {v_to_txt}\n{short_desc}"
+                short_desc = (desc or "")[:600]
+                embeds.append(
+                    make_embed(
+                        title=f"⚠️ IMGW (st. {sev or '?'}) — {event}",
+                        description=f"Ważne do: **{v_to_txt}**\n{short_desc}",
+                        color=COLOR_RED,
+                    )
                 )
 
             # Pobranie prognozy na dzisiaj i jutro
@@ -295,14 +326,21 @@ def send_discord_notifications(**context):
             is_winter = today.month in (12, 1, 2)
             frost_threshold = -10.0 if is_winter else 2.0
             frost_title = "Alert silnego mrozu" if is_winter else "Alert przymrozkowy"
-            frost_tip = " — sprawdź okrycia wrażliwych roślin." if is_winter else ""
+            frost_tip = "\nSprawdź okrycia wrażliwych roślin." if is_winter else ""
 
             for w_date, t_min, t_max, precip, wind_g, wind_avg, soil_t, hum in forecast_rows:
                 if t_min is not None and float(t_min) <= frost_threshold:
                     day_lbl = "Dzisiaj" if w_date == today else "Jutro"
-                    messages.append(
-                        f"🥶 **Dzieńdobry.** **{frost_title} ({day_lbl}, {w_date.strftime('%d.%m')}):** "
-                        f"min. **{float(t_min):.1f}°C** (max {float(t_max):.1f}°C){frost_tip}"
+                    t_max_txt = f"{float(t_max):.1f}°C" if t_max is not None else "brak"
+                    embeds.append(
+                        make_embed(
+                            title=f"🥶 {frost_title} ({day_lbl}, {w_date.strftime('%d.%m')})",
+                            description=(
+                                f"Min. **{float(t_min):.1f}°C** "
+                                f"(max {t_max_txt}){frost_tip}"
+                            ),
+                            color=COLOR_BLUE,
+                        )
                     )
 
             # 3. Trzystopniowy alert wiatrowy (50 / 70 / 90+ km/h) + opcjonalny 35 km/h
@@ -317,28 +355,54 @@ def send_discord_notifications(**context):
                 avg_txt = f"{avg_val:.1f} km/h" if wind_avg is not None else "brak"
 
                 if gust_val >= 90.0:
-                    messages.append(
-                        f"🌪️ **Dzie-nie-nie-UWAGA!!!** **Alarm krytyczny: Wichura ({day_lbl}, {date_txt}):** "
-                        f"porywy do **{gust_txt}** (śr. {avg_txt}) — ryzyko poważnych uszkodzeń drzew i słabiej "
-                        f"zakotwiczonych obiektów. Przenieś wszystko, co może odlecieć, i unikaj prac pod drzewami."
+                    has_urgent = True
+                    embeds.append(
+                        make_embed(
+                            title=f"🌪️ Alarm krytyczny: Wichura ({day_lbl}, {date_txt})",
+                            description=(
+                                f"Porywy do **{gust_txt}** (śr. w dzień: {avg_txt}).\n"
+                                f"Ryzyko poważnych uszkodzeń drzew i słabiej zakotwiczonych obiektów. "
+                                f"Przenieś wszystko, co może odlecieć, i unikaj prac pod drzewami."
+                            ),
+                            color=COLOR_RED,
+                        )
                     )
                 elif gust_val >= 70.0 or avg_val >= 55.0:
-                    messages.append(
-                        f"🚨 **Dzie-nie-nie-UWAGA!!!** **Alert pilny: Silny wiatr ({day_lbl}, {date_txt}):** "
-                        f"porywy do **{gust_txt}** (śr. {avg_txt}) — ryzyko łamania gałęzi, uszkodzeń folii "
-                        f"i przesunięcia konstrukcji. Przełóż prace pod drzewami."
+                    has_urgent = True
+                    embeds.append(
+                        make_embed(
+                            title=f"🚨 Alert pilny: Silny wiatr ({day_lbl}, {date_txt})",
+                            description=(
+                                f"Porywy do **{gust_txt}** (śr. w dzień: {avg_txt}).\n"
+                                f"Ryzyko łamania gałęzi, uszkodzeń folii i przesunięcia konstrukcji. "
+                                f"Przełóż prace pod drzewami."
+                            ),
+                            color=COLOR_RED,
+                        )
                     )
                 elif gust_val >= 50.0:
-                    messages.append(
-                        f"💨 **Dzieńdobry.** **Zabezpiecz ogród ({day_lbl}, {date_txt}):** "
-                        f"porywy do **{gust_txt}** (śr. {avg_txt}) — zamknij drzwi i okna w szklarni/tunelu, "
-                        f"zwiń parasol, podeprzyj wysokie byliny i przenieś lekkie donice."
+                    embeds.append(
+                        make_embed(
+                            title=f"💨 Zabezpiecz ogród ({day_lbl}, {date_txt})",
+                            description=(
+                                f"Porywy do **{gust_txt}** (śr. w dzień: {avg_txt}).\n"
+                                f"Zamknij drzwi i okna w szklarni/tunelu, zwiń parasol, "
+                                f"podeprzyj wysokie byliny i przenieś lekkie donice."
+                            ),
+                            color=COLOR_ORANGE,
+                        )
                     )
                 elif delicate_plants_enabled and gust_val >= 35.0:
-                    messages.append(
-                        f"🍃 **Dzieńdobry.** **Delikatne rośliny / taras ({day_lbl}, {date_txt}):** "
-                        f"porywy do **{gust_txt}** — sprawdź wysokie pomidory, młode sadzonki, lekką rozsadę "
-                        f"i donice na nieosłoniętym balkonie."
+                    embeds.append(
+                        make_embed(
+                            title=f"🍃 Delikatne rośliny / taras ({day_lbl}, {date_txt})",
+                            description=(
+                                f"Porywy do **{gust_txt}**.\n"
+                                f"Sprawdź wysokie pomidory, młode sadzonki, lekką rozsadę "
+                                f"i donice na nieosłoniętym balkonie."
+                            ),
+                            color=COLOR_PURPLE,
+                        )
                     )
 
             # 4. Deficyt wody z ostatnich 3 dni (sezon: marzec–październik)
@@ -359,9 +423,15 @@ def send_discord_notifications(**context):
                 )
                 deficit_threshold = -6.0 if today.month in (3, 10) else -10.0
                 if bal_3d < deficit_threshold and today_precip < 2.0:
-                    messages.append(
-                        f"💧 **Dzieńdobry.** **Przypomnienie o podlewaniu:** bilans wodny z 3 dni to "
-                        f"**{bal_3d:.1f} mm**, a na dziś prognoza opadów to {today_precip:.1f} mm."
+                    embeds.append(
+                        make_embed(
+                            title="💧 Przypomnienie o podlewaniu",
+                            description=(
+                                f"Bilans wodny z 3 dni: **{bal_3d:.1f} mm**\n"
+                                f"Prognoza opadów na dziś: **{today_precip:.1f} mm**"
+                            ),
+                            color=COLOR_BLUE,
+                        )
                     )
 
             # 5. Wiosenne kamienie milowe temperatury gleby (luty–czerwiec, raz na sezon)
@@ -386,9 +456,15 @@ def send_discord_notifications(**context):
                         key = f"soil_milestone_{tag}_{today.year}"
                         if avg_soil_f >= thresh and can_send_alert(cur, key):
                             sent_alert_keys.append(key)
-                            messages.append(
-                                f"🌱 **Dzieńdobry.** **Gleba przekroczyła {tag}°C!** "
-                                f"Średnia z 3 dni (6 cm) to **{avg_soil_f:.1f}°C** — można już siać/sadzić: {plants}."
+                            embeds.append(
+                                make_embed(
+                                    title=f"🌱 Gleba przekroczyła {tag}°C!",
+                                    description=(
+                                        f"Średnia z 3 dni (6 cm): **{avg_soil_f:.1f}°C**\n"
+                                        f"Można już siać/sadzić: {plants}."
+                                    ),
+                                    color=COLOR_GREEN,
+                                )
                             )
 
             # 6. Ryzyko chorób grzybowych / zarazy (czerwiec–wrzesień, maks. raz na 3 dni)
@@ -407,15 +483,22 @@ def send_discord_notifications(**context):
                 )
                 risky_days = int(cur.fetchone()[0])
                 if risky_days >= 2 and can_send_alert(cur, "fungal_risk", cooldown_days=3):
+                    has_urgent = True
                     sent_alert_keys.append("fungal_risk")
-                    messages.append(
-                        f"🍄 **Dzie-nie-nie-UWAGA!!!** **Wysokie ryzyko chorób grzybowych (zaraza / mączniak):** "
-                        f"przez {risky_days} z ostatnich 3 dni było ciepło, wilgotno (>80%) i deszczowo — "
-                        f"przejrzyj dolne liście pomidorów i ogórków."
+                    embeds.append(
+                        make_embed(
+                            title="🍄 Wysokie ryzyko chorób grzybowych",
+                            description=(
+                                f"Przez **{risky_days} z ostatnich 3 dni** było ciepło, "
+                                f"wilgotno (>80%) i deszczowo.\n"
+                                f"Przejrzyj dolne liście pomidorów i ogórków."
+                            ),
+                            color=COLOR_RED,
+                        )
                     )
 
-            # 7. Opryski i nawożenie dolistne na bazie średniego wiatru (marzec–październik)
-            if 5 <= today.month <= 9 and today_row:
+            # 7. Opryski i nawożenie dolistne (zmień zakres np. na 5..9 pod sam warzywnik)
+            if 3 <= today.month <= 10 and today_row:
                 t_max_today = float(today_row[2]) if today_row[2] is not None else None
                 precip_today = float(today_row[3]) if today_row[3] is not None else 99.0
                 wind_avg_today = float(today_row[5]) if today_row[5] is not None else None
@@ -435,12 +518,21 @@ def send_discord_notifications(**context):
                 ):
                     sent_alert_keys.append("spray_window")
                     if wind_avg_today <= 5.4:
-                        wind_note = f"optymalne warunki (śr. {wind_avg_today:.1f} km/h)"
+                        wind_note = f"Optymalne warunki (śr. 6–20: **{wind_avg_today:.1f} km/h**)."
                     else:
-                        wind_note = f"akceptowalne warunki (śr. {wind_avg_today:.1f} km/h, poniżej limitu 14,4 km/h)"
-                    messages.append(
-                        f"🧴 **Dzieńdobry.** **Dobre okno na opryski / nawożenie dolistne:** "
-                        f"{wind_note}, bez deszczu i bez upału (max {t_max_today:.1f}°C)."
+                        wind_note = (
+                            f"Akceptowalne warunki (śr. 6–20: **{wind_avg_today:.1f} km/h**, "
+                            f"poniżej limitu 14,4 km/h)."
+                        )
+                    embeds.append(
+                        make_embed(
+                            title="🧴 Dobre okno na opryski / nawożenie dolistne",
+                            description=(
+                                f"{wind_note}\n"
+                                f"Bez deszczu i bez upału (max {t_max_today:.1f}°C)."
+                            ),
+                            color=COLOR_GREEN,
+                        )
                     )
                 elif (
                     wind_avg_today is not None
@@ -450,17 +542,23 @@ def send_discord_notifications(**context):
                     sent_alert_keys.append("spray_unfavorable")
                     if wind_avg_today <= 18.0:
                         detail = (
-                            "powyżej 14,4 km/h — bez technik ograniczających znoszenie "
-                            "lepiej odłożyć oprysk (z redukcją znoszenia >=75% limit to 18 km/h)."
+                            "Bez technik ograniczających znoszenie lepiej odłożyć oprysk "
+                            "(z redukcją znoszenia ≥75% limit to 18 km/h)."
                         )
                     else:
                         detail = (
-                            "powyżej limitu 18 km/h — odłóż opryski, nawet przy użyciu "
+                            "Powyżej limitu 18 km/h — odłóż opryski, nawet przy użyciu "
                             "dyszy ograniczających znoszenie."
                         )
-                    messages.append(
-                        f"🚫 **Dzieńdobry.** **Niekorzystne warunki do oprysku:** "
-                        f"średni wiatr to **{wind_avg_today:.1f} km/h** — {detail}"
+                    embeds.append(
+                        make_embed(
+                            title="🚫 Niekorzystne warunki do oprysku",
+                            description=(
+                                f"Średni wiatr w dzień (6:00–20:00): **{wind_avg_today:.1f} km/h**\n"
+                                f"{detail}"
+                            ),
+                            color=COLOR_ORANGE,
+                        )
                     )
 
             # 8a. Niedzielne podsumowanie zadań z Planera na nadchodzący tydzień
@@ -481,9 +579,12 @@ def send_discord_notifications(**context):
                 week_tasks = cur.fetchall()
                 if week_tasks:
                     lines = [f"• **{t}** — {a}" for t, a in week_tasks]
-                    messages.append(
-                        f"📋 **Dzieńdobry.** To ja, Midgu. **Planer na tydzień T{iso_week} ({iso_year}):**\n"
-                        + "\n".join(lines)
+                    embeds.append(
+                        make_embed(
+                            title=f"📋 Planer na tydzień T{iso_week} ({iso_year})",
+                            description="\n".join(lines),
+                            color=COLOR_PURPLE,
+                        )
                     )
 
             # 8b. Czwartkowe przypomnienie o zaległych zadaniach na bieżący tydzień
@@ -503,39 +604,61 @@ def send_discord_notifications(**context):
                 open_tasks = cur.fetchall()
                 if open_tasks:
                     lines = [f"• **{t}** — {a}" for t, a in open_tasks]
-                    messages.append(
-                        f"⏰ **Dzieńdobry.** To ja, Midgu. **Przed weekendem w T{iso_week} zostało jeszcze:**\n"
-                        + "\n".join(lines)
+                    embeds.append(
+                        make_embed(
+                            title=f"⏰ Przed weekendem w T{iso_week} zostało jeszcze",
+                            description="\n".join(lines),
+                            color=COLOR_ORANGE,
+                        )
                     )
 
             # Raport testowy przy ręcznym uruchomieniu z {"force_summary": true}
             if force_summary and today_row:
                 w_date, t_min, t_max, precip, wind_g, wind_avg, soil_t, hum = today_row
+                t_min_txt = f"{float(t_min):.1f}°C" if t_min is not None else "brak"
+                t_max_txt = f"{float(t_max):.1f}°C" if t_max is not None else "brak"
+                precip_txt = f"{float(precip):.1f} mm" if precip is not None else "brak"
                 soil_txt = f"{float(soil_t):.1f}°C" if soil_t is not None else "brak"
                 hum_txt = f"{float(hum):.0f}%" if hum is not None else "brak"
                 gust_txt = f"{float(wind_g):.0f} km/h" if wind_g is not None else "brak"
                 avg_txt = f"{float(wind_avg):.1f} km/h" if wind_avg is not None else "brak"
-                messages.append(
-                    f"🌤️ **Raport testowy GardenOS ({w_date.strftime('%d.%m.%Y')}):**\n"
-                    f"Temp: {float(t_min):.1f}°C .. {float(t_max):.1f}°C | "
-                    f"Opady: {float(precip):.1f} mm\n"
-                    f"Wiatr śr.: {avg_txt} | Porywy: {gust_txt}\n"
-                    f"Wilgotność: {hum_txt} | Gleba (6 cm): {soil_txt}"
+                embeds.append(
+                    make_embed(
+                        title=f"🌤️ Raport testowy GardenOS ({w_date.strftime('%d.%m.%Y')})",
+                        description=None,
+                        color=COLOR_TEAL,
+                        fields=[
+                            {"name": "Temperatura", "value": f"{t_min_txt} .. {t_max_txt}", "inline": True},
+                            {"name": "Opady", "value": precip_txt, "inline": True},
+                            {"name": "Wilgotność", "value": hum_txt, "inline": True},
+                            {"name": "Wiatr śr. (6–20)", "value": avg_txt, "inline": True},
+                            {"name": "Porywy max", "value": gust_txt, "inline": True},
+                            {"name": "Gleba (6 cm)", "value": soil_txt, "inline": True},
+                        ],
+                    )
                 )
 
-            if not messages:
+            if not embeds:
                 print("Brak alertów do wysłania na Discorda.")
                 return
 
-            full_text = "\n\n".join(messages)
-            if len(full_text) > 1950:
-                full_text = full_text[:1950] + "\n..."
-
-            resp = requests.post(
-                webhook_url, json={"content": full_text}, timeout=15
+            greeting = (
+                f"**Dzie-nie-nie-UWAGA!!!** To ja, Midgu. Przekazuję pilne informacje na **{today.strftime('%d.%m.%Y')}**:"
+                if has_urgent
+                else f"**Dżeźdź.** To ja, Midgu. Zapraszam na raport ogrodowy na **{today.strftime('%d.%m.%Y')}**:"
             )
-            resp.raise_for_status()
-            print("Wysłano powiadomienie na Discorda.")
+
+            # Discord pozwala maksymalnie na 10 kart (embeds) w jednej wiadomości
+            for i in range(0, len(embeds), 10):
+                payload = {"embeds": embeds[i : i + 10]}
+                if i == 0:
+                    payload["content"] = greeting
+                else:
+                    time.sleep(0.5)
+                resp = requests.post(webhook_url, json=payload, timeout=15)
+                resp.raise_for_status()
+
+            print(f"Wysłano {len(embeds)} kart(y) na Discorda.")
 
             if notified_alert_ids:
                 cur.execute(
