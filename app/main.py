@@ -1,6 +1,8 @@
 import datetime
 import decimal
 import os
+import json
+import streamlit.components.v1 as components
 
 import altair as alt
 import pandas as pd
@@ -9,6 +11,7 @@ import psycopg2
 import streamlit as st
 from dateutil.tz import gettz
 from plotly.subplots import make_subplots
+from psycopg2.extras import Json
 
 WARSAW_TZ = gettz("Europe/Warsaw")
 
@@ -58,6 +61,31 @@ WMO_CODES = {
     99: "⛈️ Burza z gradem",
 }
 
+SEASON_LABELS = {
+    "przedplon": "Przedplon (wiosna)",
+    "glowny": "Plon główny (lato)",
+    "poplon": "Poplon (jesień)",
+}
+TERRAIN_LABELS = {
+    "poletko": "Poletko",
+    "foliowka": "Foliówka",
+    "grzadka": "Podwyższona grządka",
+    "sciezka": "Ścieżka",
+    "trawnik": "Trawnik",
+    "kompost": "Kompostownik",
+    "woda": "Woda / beczka",
+}
+PLANT_PALETTE = [
+    "#e76f51", "#f4a261", "#e9c46a", "#8ab17d", "#5dbb76", "#2a9d8f",
+    "#4ea8de", "#72efdd", "#a29bfe", "#f28482", "#f6bd60", "#b5e48c",
+    "#c77dff", "#ff9f1c", "#ffbf69", "#80ed99", "#90dbf4", "#ff8fab",
+]
+
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+garden_grid = components.declare_component(
+    "garden_grid",
+    path=os.path.join(_BASE_DIR, "components", "garden_grid"),
+)
 
 def get_conn():
     return psycopg2.connect(
@@ -341,6 +369,116 @@ def next_soil_milestone(avg_soil) -> str:
         return "≥10°C (buraki/fasolka OK), kolejny: 15°C"
     return "≥15°C (ciepłolubne OK)"
 
+def _as_dict(val) -> dict:
+    if not val:
+        return {}
+    if isinstance(val, str):
+        return json.loads(val)
+    return dict(val)
+
+
+def build_plants_meta(df: pd.DataFrame) -> list[dict]:
+    species_counts = df["species"].str.lower().value_counts().to_dict()
+    items = []
+    for idx, row in enumerate(df.itertuples()):
+        sp = str(row.species).strip()
+        vr = str(row.variety).strip()
+        if species_counts.get(sp.lower(), 0) > 1 and vr:
+            code = (sp[:1] + vr[:1]).upper()
+        else:
+            code = sp[:2].upper()
+        items.append(
+            {
+                "id": int(row.id),
+                "label": f"{sp} {vr}",
+                "code": code,
+                "color": PLANT_PALETTE[idx % len(PLANT_PALETTE)],
+            }
+        )
+    return items
+
+
+def load_garden_layout(year: int, season: str) -> tuple[int, int, dict, dict, bool]:
+    base_df = fetch_df(
+        "SELECT width_tiles, height_tiles, terrain_json FROM garden_base WHERE year = %s;",
+        (year,),
+    )
+    inherited = False
+    if not base_df.empty:
+        w = int(base_df.iloc[0]["width_tiles"])
+        h = int(base_df.iloc[0]["height_tiles"])
+        terrain = _as_dict(base_df.iloc[0]["terrain_json"])
+    else:
+        prev_df = fetch_df(
+            """
+            SELECT width_tiles, height_tiles, terrain_json
+            FROM garden_base
+            ORDER BY year DESC
+            LIMIT 1;
+            """
+        )
+        if not prev_df.empty:
+            w = int(prev_df.iloc[0]["width_tiles"])
+            h = int(prev_df.iloc[0]["height_tiles"])
+            terrain = _as_dict(prev_df.iloc[0]["terrain_json"])
+            inherited = True
+        else:
+            w, h, terrain = 110, 110, {}
+
+    pl_df = fetch_df(
+        "SELECT plants_json FROM garden_plantings WHERE year = %s AND season = %s;",
+        (year, season),
+    )
+    plants = _as_dict(pl_df.iloc[0]["plants_json"]) if not pl_df.empty else {}
+    return w, h, terrain, plants, inherited
+
+
+def save_garden_layout(
+    year: int, season: str, w: int, h: int, terrain: dict, plants: dict
+):
+    conn = get_conn()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO garden_base (year, width_tiles, height_tiles, terrain_json, updated_at)
+                    VALUES (%s, %s, %s, %s, NOW())
+                    ON CONFLICT (year) DO UPDATE SET
+                        width_tiles = EXCLUDED.width_tiles,
+                        height_tiles = EXCLUDED.height_tiles,
+                        terrain_json = EXCLUDED.terrain_json,
+                        updated_at = NOW();
+                    """,
+                    (year, w, h, Json(terrain)),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO garden_plantings (year, season, plants_json, updated_at)
+                    VALUES (%s, %s, %s, NOW())
+                    ON CONFLICT (year, season) DO UPDATE SET
+                        plants_json = EXCLUDED.plants_json,
+                        updated_at = NOW();
+                    """,
+                    (year, season, Json(plants)),
+                )
+    finally:
+        conn.close()
+
+
+def make_starter_terrain(w: int = 110, h: int = 110) -> dict:
+    """Poletko 2×5 m + ścieżka 1×5 m + foliówka 2×5 m na środku siatki."""
+    terrain = {}
+    x0 = max(0, (w - 50) // 2)
+    y0 = max(0, (h - 50) // 2)
+    for y in range(y0, min(h, y0 + 50)):
+        for x in range(x0, min(w, x0 + 20)):
+            terrain[f"{x},{y}"] = "poletko"
+        for x in range(x0 + 20, min(w, x0 + 30)):
+            terrain[f"{x},{y}"] = "sciezka"
+        for x in range(x0 + 30, min(w, x0 + 50)):
+            terrain[f"{x},{y}"] = "foliowka"
+    return terrain
 
 st.set_page_config(page_title="GardenOS", page_icon="🌱", layout="centered")
 st.title("🌱 GardenOS")
@@ -416,7 +554,7 @@ if not today_tomorrow_df.empty:
 spray_level, spray_text = evaluate_spray_window(today_row, tomorrow_row, today)
 
 tab_dashboard, tab_pogoda, tab_planer, tab_zbiory, tab_koszty, tab_cennik = st.tabs(
-    ["📊 Dashboard", "🌤️ Pogoda", "✅ Planer", "🧺 Zbiory", "💸 Koszty", "🏷️ Cennik"]
+    ["📊 Dashboard", "🌤️ Pogoda", "🗺️ Mapa ogrodu", "✅ Planer", "🧺 Zbiory", "💸 Koszty", "🏷️ Cennik"]
 )
 
 # ---------- TAB 1: DASHBOARD ----------
@@ -842,7 +980,7 @@ with tab_pogoda:
         fig_water.update_yaxes(title_text="mm / dzień", secondary_y=False)
         fig_water.update_yaxes(title_text="Bilans 3 dni (mm)", secondary_y=True)
         st.plotly_chart(fig_water, use_container_width=True)
-        
+
         # --- Wykres 3: Wiatr dzienny i porywy ---
         st.subheader("💨 Wiatr dzienny (6:00–20:00) i porywy")
         show_storm_lines = st.checkbox(
@@ -1011,6 +1149,147 @@ with tab_pogoda:
                 }
             )
             st.dataframe(hist_table, hide_index=True, use_container_width=True)
+
+# ---------- TAB 2b: MAPA OGRODU ----------
+with tab_mapa:
+    if "grid_msg" in st.session_state:
+        st.success(st.session_state.pop("grid_msg"))
+    if "grid_reload_token" not in st.session_state:
+        st.session_state["grid_reload_token"] = 0
+
+    mc1, mc2, mc3 = st.columns([1, 1.4, 1.4])
+    map_year = int(
+        mc1.number_input(
+            "Rok",
+            min_value=2025,
+            max_value=2035,
+            value=today.year,
+            step=1,
+            key="map_year",
+        )
+    )
+    map_season = mc2.selectbox(
+        "Sezon nasadzeń",
+        list(SEASON_LABELS.keys()),
+        format_func=lambda k: SEASON_LABELS[k],
+        index=1,
+        key="map_season",
+    )
+    show_ghost = mc3.toggle(
+        f"Podgląd {map_year - 1} (płodozmian)",
+        value=False,
+        key="map_show_ghost",
+    )
+
+    grid_w, grid_h, terrain_data, plants_data, terrain_inherited = load_garden_layout(
+        map_year, map_season
+    )
+    if terrain_inherited:
+        st.caption(
+            f"Teren na {map_year} skopiowano podglądowo z ostatniego zapisanego roku — "
+            f"kliknij **Zapisz układ**, żeby utrwalić."
+        )
+
+    ghost_plants = {}
+    if show_ghost:
+        _, _, _, ghost_plants, _ = load_garden_layout(map_year - 1, map_season)
+        if not ghost_plants:
+            st.caption(f"Brak zapisanych nasadzeń z {map_year - 1} ({SEASON_LABELS[map_season]}).")
+
+    with st.expander("⚙️ Wymiary siatki i szablon startowy"):
+        st.caption(
+            f"Aktualnie: **{grid_w / 10:.1f} × {grid_h / 10:.1f} m** "
+            f"({grid_w} × {grid_h} kafelków po 10 cm)."
+        )
+        ec1, ec2, ec3 = st.columns([1, 1, 1.4])
+        new_w_m = ec1.number_input("Szerokość (m)", min_value=5, max_value=30, value=max(5, grid_w // 10), step=1)
+        new_h_m = ec2.number_input("Długość (m)", min_value=5, max_value=30, value=max(5, grid_h // 10), step=1)
+        if ec3.button("Zastosuj wymiary", use_container_width=True):
+            nw, nh = int(new_w_m * 10), int(new_h_m * 10)
+            t_trim = {
+                k: v for k, v in terrain_data.items()
+                if int(k.split(",")[0]) < nw and int(k.split(",")[1]) < nh
+            }
+            p_trim = {
+                k: v for k, v in plants_data.items()
+                if int(k.split(",")[0]) < nw and int(k.split(",")[1]) < nh
+            }
+            save_garden_layout(map_year, map_season, nw, nh, t_trim, p_trim)
+            st.session_state["grid_reload_token"] += 1
+            st.session_state["grid_msg"] = f"Zmieniono wymiary siatki na {nw / 10:.0f} × {nh / 10:.0f} m."
+            st.rerun()
+
+        if st.button(
+            "Wstaw szablon startowy (poletko 2×5 m + ścieżka 1 m + foliówka 2×5 m)",
+            use_container_width=True,
+        ):
+            starter = make_starter_terrain(grid_w, grid_h)
+            save_garden_layout(map_year, map_season, grid_w, grid_h, starter, plants_data)
+            st.session_state["grid_reload_token"] += 1
+            st.session_state["grid_msg"] = "Wstawiono szablon startowy na środku siatki."
+            st.rerun()
+
+    plants_meta = build_plants_meta(plants_df)
+    layout_key = f"{map_year}_{map_season}"
+
+    result = garden_grid(
+        widthTiles=grid_w,
+        heightTiles=grid_h,
+        layoutKey=layout_key,
+        reloadToken=st.session_state["grid_reload_token"],
+        terrain=terrain_data,
+        plants=plants_data,
+        plantsList=plants_meta,
+        ghostPlants=ghost_plants,
+        showGhost=show_ghost,
+        key="garden_grid_canvas",
+    )
+
+    if isinstance(result, dict) and result.get("action") == "save":
+        nonce = result.get("nonce")
+        if nonce != st.session_state.get("last_grid_nonce"):
+            save_garden_layout(
+                map_year,
+                map_season,
+                int(result.get("widthTiles", grid_w)),
+                int(result.get("heightTiles", grid_h)),
+                result.get("terrain", {}),
+                result.get("plants", {}),
+            )
+            st.session_state["last_grid_nonce"] = nonce
+            terrain_data = result.get("terrain", {})
+            plants_data = result.get("plants", {})
+            st.success(f"Zapisano układ ({map_year}, {SEASON_LABELS[map_season]}).")
+
+    # Podsumowanie powierzchni (1 kafelek = 0,01 m²)
+    st.subheader("Powierzchnia na mapie")
+    sc1, sc2 = st.columns(2)
+    with sc1:
+        if terrain_data:
+            t_counts = pd.Series(list(terrain_data.values())).value_counts()
+            t_df = pd.DataFrame(
+                {
+                    "Strefa": [TERRAIN_LABELS.get(k, k) for k in t_counts.index],
+                    "m²": (t_counts.values * 0.01).round(2),
+                }
+            )
+            st.dataframe(t_df, hide_index=True, use_container_width=True)
+        else:
+            st.caption("Brak narysowanego terenu — użyj pędzla lub wstaw szablon startowy.")
+
+    with sc2:
+        if plants_data:
+            id_to_lbl = {p["id"]: p["label"] for p in plants_meta}
+            p_counts = pd.Series(list(plants_data.values())).value_counts()
+            p_df = pd.DataFrame(
+                {
+                    "Roślina": [id_to_lbl.get(int(k), f"ID {k}") for k in p_counts.index],
+                    "m²": (p_counts.values * 0.01).round(2),
+                }
+            )
+            st.dataframe(p_df, hide_index=True, use_container_width=True)
+        else:
+            st.caption("Brak posadzonych roślin w tym sezonie.")
 
 # ---------- TAB 3: PLANER ----------
 with tab_planer:
